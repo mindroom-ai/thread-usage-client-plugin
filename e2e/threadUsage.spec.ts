@@ -9,7 +9,13 @@ import {
   registerDisposableUser,
   type DisposableUser,
 } from '@mindroom/e2e/disposableAccounts';
-import { joinRoom, registerAgentAccount, sendRoomMessage } from '@mindroom/e2e/matrix';
+import {
+  joinRoom,
+  matrixFetch,
+  registerAgentAccount,
+  sendRoomMessage,
+  sendStateEvent,
+} from '@mindroom/e2e/matrix';
 import { setRoomCompact } from '@mindroom/e2e/roomViewSwitch';
 
 // End-to-end verification of `thread-usage-client-plugin` (Option B: quiet inline telemetry strip
@@ -373,4 +379,70 @@ test('keeps telemetry legible on a phone viewport in dark and light modes', asyn
   } finally {
     await context.close();
   }
+});
+
+test('shows custom-named agent usage live when the room publishes its roster', async ({ page }) => {
+  test.setTimeout(120_000);
+  const person = await registerDisposableUser(
+    `usage_custom_viewer_${RUN}`,
+    'thread-usage-e2e-pass'
+  );
+  const agent = await registerDisposableUser(`release_helper_${RUN}`, 'thread-usage-e2e-pass');
+  const router = await registerAgentAccount(HOMESERVER, 'router');
+  const roomId = await createRoom(HOMESERVER, person.accessToken, {
+    name: 'Custom Agent Usage',
+    invite: [router.userId, agent.userId],
+  });
+  await joinRoom(HOMESERVER, router.accessToken, roomId);
+  await joinRoom(HOMESERVER, agent.accessToken, roomId);
+  const levels = await matrixFetch<{
+    users?: Record<string, number>;
+    events?: Record<string, number>;
+  }>(HOMESERVER, `/rooms/${encodeURIComponent(roomId)}/state/m.room.power_levels`, {
+    accessToken: person.accessToken,
+  });
+  await sendStateEvent(HOMESERVER, person.accessToken, roomId, 'm.room.power_levels', '', {
+    ...levels,
+    users: { ...levels.users, [router.userId]: 50 },
+    events: { ...levels.events, 'io.mindroom.router': 50, 'io.mindroom.accounts': 50 },
+  });
+  await sendStateEvent(HOMESERVER, router.accessToken, roomId, 'io.mindroom.router', '', {
+    user_id: router.userId,
+  });
+
+  const rootId = await sendRoomMessage(HOMESERVER, person.accessToken, roomId, {
+    msgtype: 'm.text',
+    body: 'Draft the release notes',
+  });
+  await sendRoomMessage(
+    HOMESERVER,
+    agent.accessToken,
+    roomId,
+    threadReply(rootId, 'Release notes drafted.', {
+      'io.mindroom.ai_run': { version: 1, status: 'completed', cost: { usd: '0.27' } },
+    })
+  );
+
+  await loginWithPassword(page, { homeserver: HOMESERVER, ...person });
+  await page.goto(`/home/${encodeURIComponent(roomId)}/`);
+  await setRoomCompact(page, true);
+  await expect(card(page, rootId)).toBeVisible({ timeout: 60_000 });
+  await enableThreadUsagePlugin(page);
+  const strip = usageStrip(page, rootId);
+  await expect(strip).toHaveCount(0);
+
+  // Publish trust without adding a message or navigating away from the mounted card.
+  await sendStateEvent(
+    HOMESERVER,
+    router.accessToken,
+    roomId,
+    'io.mindroom.accounts',
+    router.userId,
+    { accounts: [agent.userId, router.userId] }
+  );
+  await expect(strip.locator('[data-usage-cost]')).toHaveText(/^(?:≥ )?\$0\.27$/);
+  await card(page, rootId).hover();
+  const hoverDetails = page.locator('[data-thread-card-details] [data-thread-usage-details]');
+  await expect(hoverDetails).toBeVisible();
+  await expect(hoverDetails).toContainText('$0.27');
 });

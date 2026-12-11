@@ -23,6 +23,8 @@ const ROOM_ID = '!dev:example.org';
 const VIEWER = '@alice:example.org';
 const AGENT = '@mindroom_dev:example.org';
 const FOREIGN_AGENT = '@mindroom_dev:other.example';
+const CUSTOM_AGENT = '@release_helper:example.org';
+const ROUTER = '@mindroom_router:example.org';
 
 const makeEvent = (
   id: string,
@@ -219,24 +221,117 @@ describe('summarizeThreadUsage', () => {
       }),
       room
     );
-    expect(summarizeThreadUsage(room, '$missing', VIEWER)).toBeUndefined();
-    expect(summarizeThreadUsage(room, '$root', VIEWER)).toBeUndefined();
+    expect(summarizeThreadUsage(room, '$missing')).toBeUndefined();
+    expect(summarizeThreadUsage(room, '$root')).toBeUndefined();
     expect(threadHasUsage(room, '$root')).toBe(false);
 
-    const { room: ignoredRoom } = await createFixture([
+    const { room: ignoredRoom, thread: usageThread } = await createFixture([
       makeEvent('$r1', AGENT, {
         'io.mindroom.ai_run': { version: 1, status: 'completed', cost: { usd: '0.10' } },
       }),
     ]);
-    expect(
-      summarizeThreadUsage(ignoredRoom, '$root', VIEWER, (id) => id === AGENT)
-    ).toBeUndefined();
+    expect(summarizeThreadUsage(ignoredRoom, '$root', (id) => id === AGENT)).toBeUndefined();
 
     // Signed-out client (getUserId() === null, getSafeUserId() throws) returns false cleanly.
     const signedOutClient = createClient({ baseUrl: 'https://example.org' });
     const signedOutRoom = new Room(ROOM_ID, signedOutClient, '');
     expect(() => signedOutClient.getSafeUserId()).toThrow();
+    const getSafeUserId = vi.spyOn(signedOutClient, 'getSafeUserId');
+    vi.spyOn(signedOutRoom, 'getThread').mockReturnValue(usageThread);
     expect(threadHasUsage(signedOutRoom, '$root')).toBe(false);
+    expect(getSafeUserId).not.toHaveBeenCalled();
+  });
+
+  const setCustomAgentRoster = (
+    room: Room,
+    {
+      sender = CUSTOM_AGENT,
+      router = ROUTER,
+      routerLevel = 50,
+      listed = true,
+      membership,
+    }: {
+      sender?: string;
+      router?: string;
+      routerLevel?: number;
+      listed?: boolean;
+      membership?: string;
+    } = {}
+  ) => {
+    const state = (
+      type: string,
+      sender: string,
+      content: Record<string, unknown>,
+      state_key = ''
+    ) => new MatrixEvent({ type, sender, content, state_key, room_id: room.roomId });
+    room.currentState.setStateEvents([
+      state(EventType.RoomCreate, VIEWER, { creator: VIEWER, room_version: '11' }),
+      state(EventType.RoomPowerLevels, VIEWER, {
+        users: { [router]: routerLevel },
+        state_default: 50,
+      }),
+      state('io.mindroom.router', router, { user_id: router }),
+      state(
+        'io.mindroom.accounts',
+        router,
+        { accounts: listed ? [router, sender] : [router] },
+        router
+      ),
+      ...(membership ? [state(EventType.RoomMember, sender, { membership }, sender)] : []),
+    ]);
+  };
+
+  it.each([
+    { name: 'joined agent on the anchored roster', membership: 'join', trusted: true },
+    { name: 'agent on the anchored roster with membership unloaded', trusted: true },
+    { name: 'router without a recognized identity', router: '@router:example.org' },
+    { name: 'router without the power to bind itself', routerLevel: 0 },
+    { name: 'agent missing from the roster', listed: false },
+    { name: 'listed agent on a foreign homeserver', sender: '@release_helper:other.example' },
+    { name: 'listed agent who left the room', membership: 'leave' },
+  ])('checks custom agent trust: $name', async (roster) => {
+    const { sender = CUSTOM_AGENT, trusted = false } = roster;
+    const { room } = await createFixture([
+      makeEvent('$custom', sender, {
+        'io.mindroom.ai_run': { version: 1, cost: { usd: '0.27' } },
+      }),
+    ]);
+    setCustomAgentRoster(room, roster);
+
+    expect(threadHasUsage(room, '$root')).toBe(trusted);
+    const summary = summarizeThreadUsage(room, '$root');
+    if (trusted) expect(summary?.totalCostUsd).toBe(0.27);
+    else expect(summary).toBeUndefined();
+  });
+
+  it('keeps roster-trusted usage from a roomless bundled edit', async () => {
+    const { room, thread } = await createFixture([makeEvent('$custom', CUSTOM_AGENT, {})]);
+    setCustomAgentRoster(room, { membership: 'join' });
+    const edit = makeEdit(
+      '$final',
+      '$custom',
+      CUSTOM_AGENT,
+      { 'io.mindroom.ai_run': { version: 1, cost: { usd: '0.27' } } },
+      1_700_000_001_000
+    ).event;
+    delete edit.room_id;
+    // Only unsigned contains the final metadata; the SDK has not applied the edit.
+    const reply = thread.findEventById('$custom')!;
+    reply.setUnsigned({ 'm.relations': { 'm.replace': edit } });
+    expect(reply.replacingEvent()).toBeNull();
+
+    const getContent = MatrixEvent.prototype.getContent;
+    // The host guard isn't exported by the SDK. Model its stripping of metadata when the
+    // bundle has no room context, while keeping its edited text and relation readable.
+    vi.spyOn(MatrixEvent.prototype, 'getContent').mockImplementation(function (this: MatrixEvent) {
+      const content = getContent.call(this);
+      return this.getId() === '$final' && this.getRoomId() !== room.roomId
+        ? { ...content, 'm.new_content': { msgtype: 'm.text', body: '$final' } }
+        : content;
+    });
+
+    expect(summarizeThreadUsage(room, '$root')?.totalCostUsd).toBe(0.27);
+    expect(threadHasUsage(room, '$root')).toBe(true);
   });
 
   it('sums micro-dollars + subagents, token breakdown, model recency, and latest clamped context', async () => {
@@ -291,7 +386,7 @@ describe('summarizeThreadUsage', () => {
       }),
     ]);
 
-    const summary = summarizeThreadUsage(room, '$root', VIEWER);
+    const summary = summarizeThreadUsage(room, '$root');
     expect(summary).toBeDefined();
     expect(summary?.totalCostUsd).toBe(0.64);
     expect(summary?.subagentsCostUsd).toBe(0.34);
@@ -331,7 +426,7 @@ describe('summarizeThreadUsage', () => {
           'io.mindroom.ai_run': { version: 1, status, cost: { subagents_usd: '0.02' } },
         }),
       ]);
-      const summary = summarizeThreadUsage(room, '$root', VIEWER);
+      const summary = summarizeThreadUsage(room, '$root');
       expect(summary?.totalCostUsd).toBe(0.1);
       expect(summary?.tokensComplete).toBe(true);
       expect(summary?.costComplete).toBe(false);
@@ -348,7 +443,7 @@ describe('summarizeThreadUsage', () => {
         'io.mindroom.stream_status': 'interrupted',
       }),
     ]);
-    const summary = summarizeThreadUsage(room, '$root', VIEWER);
+    const summary = summarizeThreadUsage(room, '$root');
     expect(summary?.totalCostUsd).toBe(0.12);
     expect(summary?.tokensComplete).toBe(true);
     expect(summary?.costComplete).toBe(false);
@@ -362,7 +457,7 @@ describe('summarizeThreadUsage', () => {
         'io.mindroom.stream_status': 'completed',
       }),
     ]);
-    expect(summarizeThreadUsage(room2, '$root', VIEWER)?.costComplete).toBe(false);
+    expect(summarizeThreadUsage(room2, '$root')?.costComplete).toBe(false);
   });
 
   it('walks linked older timelines and tracks partial vs complete history flags', async () => {
@@ -379,7 +474,7 @@ describe('summarizeThreadUsage', () => {
       ],
       { fetched: false }
     );
-    expect(summarizeThreadUsage(room, '$root', VIEWER)?.tokensComplete).toBe(false);
+    expect(summarizeThreadUsage(room, '$root')?.tokensComplete).toBe(false);
 
     thread.initialEventsFetched = true;
     const ts = thread.getUnfilteredTimelineSet();
@@ -401,14 +496,14 @@ describe('summarizeThreadUsage', () => {
     older.setNeighbouringTimeline(live, Direction.Forward);
     live.setNeighbouringTimeline(older, Direction.Backward);
 
-    const partial = summarizeThreadUsage(room, '$root', VIEWER);
+    const partial = summarizeThreadUsage(room, '$root');
     expect(partial?.totalCostUsd).toBe(0.75);
     expect(partial?.totalTokens).toBe(48_000);
     expect(partial?.costComplete).toBe(false);
     expect(partial?.tokensComplete).toBe(false);
 
     older.setPaginationToken(null, Direction.Backward);
-    const complete = summarizeThreadUsage(room, '$root', VIEWER);
+    const complete = summarizeThreadUsage(room, '$root');
     expect(complete?.costComplete).toBe(true);
     expect(complete?.tokensComplete).toBe(true);
   });
@@ -498,7 +593,7 @@ describe('summarizeThreadUsage', () => {
     });
     r3InThread.makeReplaced(undecryptable);
 
-    const summary = summarizeThreadUsage(room, '$root', VIEWER);
+    const summary = summarizeThreadUsage(room, '$root');
     expect(summary?.totalCostUsd).toBe(0.45);
     expect(summary?.pricedReplyCount).toBe(2);
     expect(summary?.models).toEqual(['Opus 5.5']);
@@ -612,7 +707,7 @@ describe('summarizeThreadUsage', () => {
       },
     };
 
-    const summary = summarizeThreadUsage(room, '$root', VIEWER);
+    const summary = summarizeThreadUsage(room, '$root');
     expect(summary?.totalCostUsd).toBe(0.75);
     expect(summary?.models).toEqual(['Opus 5.5']);
   });
@@ -668,7 +763,7 @@ describe('summarizeThreadUsage', () => {
     expect(thread.events).toHaveLength(0);
     expect(threadHasUsage(room, '$unopened')).toBe(true);
 
-    const summary = summarizeThreadUsage(room, '$unopened', VIEWER);
+    const summary = summarizeThreadUsage(room, '$unopened');
     expect(summary).toEqual({
       totalCostUsd: 0.12,
       subagentsCostUsd: 0.03,
@@ -726,7 +821,7 @@ describe('summarizeThreadUsage', () => {
     const agentThread = room.createThread('$agent_root', agentRoot, [], false);
     await vi.waitFor(() => expect(agentThread.replyToEvent?.getId()).toBe('$agent_latest'));
 
-    const both = summarizeThreadUsage(room, '$agent_root', VIEWER);
+    const both = summarizeThreadUsage(room, '$agent_root');
     expect(both?.totalCostUsd).toBe(0.17);
     expect(both?.models).toEqual(['Opus 5.5', 'Sonnet 4.6']);
     expect(both?.context?.percentage).toBe(64);

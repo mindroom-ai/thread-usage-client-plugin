@@ -7,7 +7,7 @@
   "type": "module",
   "mindroomClientPlugin": {
     "id": "thread-usage",
-    "apiVersion": 67,
+    "apiVersion": 79,
     "defaultEnabled": false,
     "entry": "./src/index.tsx"
   },

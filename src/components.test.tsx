@@ -1,4 +1,5 @@
 // @vitest-environment jsdom
+import { useSyncExternalStore } from 'react';
 import { act } from 'react-dom/test-utils';
 import {
   ClientEvent,
@@ -14,6 +15,7 @@ import {
 } from 'matrix-js-sdk';
 import { FeatureSupport } from 'matrix-js-sdk/lib/models/thread';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import * as matrixSdk from '@mindroom/client-sdk/matrix';
 import { renderPluginComponent } from '@mindroom/client-sdk/testing';
 import plugin from './index';
 import { ThreadCardUsage } from './ThreadCardUsage';
@@ -94,6 +96,119 @@ describe('ThreadCardUsage, ThreadUsageDetails, and room event multiplexer', () =
     }
     return thread;
   };
+
+  const createCustomAgentThread = async () => {
+    const customAgent = '@release_helper:example.org';
+    const router = '@mindroom_router:example.org';
+    const { client, room } = createRoom();
+    await addThread(client, room, '$custom', [
+      msg('$custom_reply', customAgent, {
+        'io.mindroom.ai_run': { version: 1, cost: { usd: '0.27' } },
+      }),
+    ]);
+    const state = (
+      type: string,
+      sender: string,
+      content: Record<string, unknown>,
+      state_key = ''
+    ) => new MatrixEvent({ type, sender, content, state_key, room_id: ROOM_ID });
+    room.currentState.setStateEvents([
+      state(EventType.RoomCreate, VIEWER, { creator: VIEWER, room_version: '11' }),
+      state(EventType.RoomPowerLevels, VIEWER, { users: { [router]: 50 }, state_default: 50 }),
+      state('io.mindroom.router', router, { user_id: router }),
+      state(EventType.RoomMember, customAgent, { membership: 'join' }, customAgent),
+    ]);
+    const setRoster = (listed: boolean) =>
+      room.currentState.setStateEvents([
+        state(
+          'io.mindroom.accounts',
+          router,
+          { accounts: listed ? [router, customAgent] : [router] },
+          router
+        ),
+      ]);
+    return { room, setRoster };
+  };
+
+  const renderCustomUsage = (room: Room) =>
+    renderPluginComponent(
+      <>
+        <ThreadCardUsage room={room} threadId="$custom" />
+        <ThreadUsageDetails room={room} threadId="$custom" />
+      </>,
+      { id: PLUGIN_ID, plugin, client: room.client }
+    );
+
+  it('renders the card and details for an anchored custom-named agent', async () => {
+    const { room, setRoster } = await createCustomAgentThread();
+    setRoster(true);
+    const { container } = await renderCustomUsage(room);
+    expect(container.querySelector('[data-usage-cost]')?.textContent).toBe('$0.27');
+    expect(container.querySelector('[data-usage-detail="cost"]')?.textContent).toContain('$0.27');
+  });
+
+  it('refreshes mounted usage from the room trust version alone', async () => {
+    const { room, setRoster } = await createCustomAgentThread();
+    // The test renderer doesn't start the host trust store. Drive only its version hook,
+    // leaving sender classification to the real SDK and the room's state.
+    let version = 0;
+    const listeners = new Set<() => void>();
+    const subscribe = (notify: () => void) => {
+      listeners.add(notify);
+      return () => {
+        listeners.delete(notify);
+      };
+    };
+    const useTestTrustVersion = () => useSyncExternalStore(subscribe, () => version);
+    const trustHook = vi
+      .spyOn(matrixSdk, 'useAgentTrustVersion')
+      .mockImplementation(useTestTrustVersion);
+
+    const { container } = await renderCustomUsage(room);
+    expect(trustHook).toHaveBeenCalledWith(room.roomId);
+    expect(container.querySelector('[data-thread-usage-card]')).toBeNull();
+    expect(container.querySelector('[data-thread-usage-details]')).toBeNull();
+
+    const publishRoster = (listed: boolean) =>
+      act(async () => {
+        // Update state directly: no room timeline or thread event dirties the usage cache.
+        setRoster(listed);
+        version += 1;
+        listeners.forEach((notify) => notify());
+      });
+    await publishRoster(true);
+    expect(container.querySelector('[data-usage-cost]')?.textContent).toBe('$0.27');
+    expect(container.querySelector('[data-usage-detail="cost"]')?.textContent).toContain('$0.27');
+
+    await publishRoster(false);
+    expect(container.querySelector('[data-thread-usage-card]')).toBeNull();
+    expect(container.querySelector('[data-thread-usage-details]')).toBeNull();
+  });
+
+  it('does not reuse cached usage when a different client supplies the ignore list', async () => {
+    const { client, room } = createRoom();
+    await addThread(client, room, '$ignored', [
+      msg('$ignored_reply', AGENT, { 'io.mindroom.ai_run': { version: 1, cost: { usd: '0.10' } } }),
+    ]);
+    const card = await renderPluginComponent(<ThreadCardUsage room={room} threadId="$ignored" />, {
+      id: PLUGIN_ID,
+      plugin,
+      client,
+    });
+    expect(card.container.querySelector('[data-usage-cost]')?.textContent).toBe('$0.10');
+
+    const otherClient = createClient({ baseUrl: 'https://example.org', userId: VIEWER });
+    vi.spyOn(otherClient, 'isUserIgnored').mockImplementation((userId) => userId === AGENT);
+    const details = await renderPluginComponent(
+      <ThreadUsageDetails room={room} threadId="$ignored" />,
+      {
+        id: PLUGIN_ID,
+        plugin,
+        client: otherClient,
+      }
+    );
+    expect(details.container.querySelector('[data-thread-usage-details]')).toBeNull();
+  });
 
   it('renders quiet Option B strip with config toggles and zero interactive controls', async () => {
     const { client, room } = createRoom();
