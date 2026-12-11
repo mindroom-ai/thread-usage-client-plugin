@@ -14,7 +14,11 @@ import {
   type Room,
   type Thread,
 } from 'matrix-js-sdk';
-import { isMindroomAgentUserId, useMatrixClient } from '@mindroom/client-sdk/matrix';
+import {
+  isRoomMindroomAgent,
+  useAgentTrustVersion,
+  useMatrixClient,
+} from '@mindroom/client-sdk/matrix';
 import { clampContextPercentage, formatModelLabel } from './format';
 
 export const PLUGIN_ID = 'thread-usage';
@@ -76,16 +80,6 @@ const asDecimal = (v: unknown): number | undefined => {
   const n = asFinite(typeof v === 'string' && DECIMAL_STRING.test(v) ? Number(v) : v);
   return n !== undefined && n >= 0 ? n : undefined;
 };
-const serverOf = (userId: string): string | undefined => {
-  const colon = userId.startsWith('@') ? userId.indexOf(':') : -1;
-  return colon >= 2 && colon < userId.length - 1 ? userId.slice(colon + 1) : undefined;
-};
-const isTrustedAgent = (sender: string | undefined, viewerId: string | undefined): boolean =>
-  !!sender &&
-  !!viewerId &&
-  isMindroomAgentUserId(sender) &&
-  serverOf(sender) !== undefined &&
-  serverOf(sender) === serverOf(viewerId);
 
 /** Parses `plugins["thread-usage"]` options with all card toggles defaulting to `true`. */
 export function readUsageConfig(raw: unknown): ThreadUsageConfig {
@@ -306,7 +300,6 @@ const extractContext = (
 export function summarizeThreadUsage(
   room: Room,
   threadId: string,
-  viewerId: string | undefined,
   isUserIgnored?: (userId: string) => boolean
 ): ThreadUsageSummary | undefined {
   const thread = room.getThread(threadId);
@@ -332,7 +325,7 @@ export function summarizeThreadUsage(
     const eventId = ev.getId();
     if (!eventId || ev.isRedacted() || isReactionOrEdit(ev)) continue;
     const sender = ev.getSender() ?? '';
-    if (!isTrustedAgent(sender, viewerId) || isUserIgnored?.(sender)) continue;
+    if (!isRoomMindroomAgent(room, sender) || isUserIgnored?.(sender)) continue;
 
     const { aiRun, streamStatus } = resolveReplyMetadata(thread, ev, eventId);
     const cost = isRecord(aiRun?.cost) ? aiRun.cost : undefined;
@@ -386,16 +379,12 @@ export function summarizeThreadUsage(
   };
 }
 
-const getViewerId = (room: Room, mx?: MatrixClient) =>
-  room.client?.getUserId?.() ?? (room.myUserId || undefined) ?? mx?.getUserId?.() ?? undefined;
-const getIgnored = (room: Room, mx?: MatrixClient): ((u: string) => boolean) | undefined => {
-  const src = typeof mx?.isUserIgnored === 'function' ? mx : room.client;
-  return typeof src?.isUserIgnored === 'function' ? (u) => src.isUserIgnored(u) : undefined;
-};
+const getIgnored = (source: MatrixClient | undefined): ((u: string) => boolean) | undefined =>
+  typeof source?.isUserIgnored === 'function' ? (u) => source.isUserIgnored(u) : undefined;
 
 /** Synchronous check for `threadDetails.shows`. */
 export function threadHasUsage(room: Room, threadId: string): boolean {
-  return summarizeThreadUsage(room, threadId, getViewerId(room), getIgnored(room)) !== undefined;
+  return summarizeThreadUsage(room, threadId, getIgnored(room.client)) !== undefined;
 }
 
 const sameSummary = (a: ThreadUsageSummary | undefined, b: ThreadUsageSummary | undefined) =>
@@ -405,7 +394,11 @@ const sameSummary = (a: ThreadUsageSummary | undefined, b: ThreadUsageSummary | 
 type ThreadChannel = {
   listeners: Set<() => void>;
   dirty: boolean;
-  cached?: { viewerId?: string; snapshot?: ThreadUsageSummary };
+  cached?: {
+    trustVersion: number;
+    ignoreSource: MatrixClient | undefined;
+    snapshot?: ThreadUsageSummary;
+  };
 };
 type RoomUsageBus = {
   channels: Map<string, ThreadChannel>;
@@ -581,17 +574,23 @@ const subscribeThread = (
 const readSnapshot = (
   room: Room,
   threadId: string,
-  viewerId: string | undefined,
-  ignored: ((u: string) => boolean) | undefined,
+  trustVersion: number,
+  ignoreSource: MatrixClient | undefined,
   prev: ThreadUsageSummary | undefined
 ): ThreadUsageSummary | undefined => {
   const ch = roomBuses.get(room)?.channels.get(threadId);
-  if (ch && !ch.dirty && ch.cached && ch.cached.viewerId === viewerId) return ch.cached.snapshot;
-  const next = summarizeThreadUsage(room, threadId, viewerId, ignored);
+  if (
+    ch &&
+    !ch.dirty &&
+    ch.cached?.trustVersion === trustVersion &&
+    ch.cached.ignoreSource === ignoreSource
+  )
+    return ch.cached.snapshot;
+  const next = summarizeThreadUsage(room, threadId, getIgnored(ignoreSource));
   const base = ch?.cached ? ch.cached.snapshot : prev;
   const snapshot = sameSummary(base, next) ? base : next;
   if (ch) {
-    ch.cached = { viewerId, snapshot };
+    ch.cached = { trustVersion, ignoreSource, snapshot };
     ch.dirty = false;
   }
   return snapshot;
@@ -600,15 +599,15 @@ const readSnapshot = (
 /** Live hook returning AI run telemetry for `threadId` in `room` via the shared per-Room/client bus. */
 export function useThreadUsage(room: Room, threadId: string): ThreadUsageSummary | undefined {
   const mx = useMatrixClient();
-  const viewerId = getViewerId(room, mx);
-  const ignored = getIgnored(room, mx);
+  const trustVersion = useAgentTrustVersion(room.roomId);
+  const ignoreSource = typeof mx?.isUserIgnored === 'function' ? mx : room.client;
   const lastRef = useRef<ThreadUsageSummary | undefined>(undefined);
   const subscribe = useCallback(
     (notify: () => void) => subscribeThread(room, mx, threadId, notify),
     [room, mx, threadId]
   );
   return useSyncExternalStore(subscribe, () => {
-    const next = readSnapshot(room, threadId, viewerId, ignored, lastRef.current);
+    const next = readSnapshot(room, threadId, trustVersion, ignoreSource, lastRef.current);
     lastRef.current = next;
     return next;
   });
