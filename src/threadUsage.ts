@@ -183,12 +183,13 @@ const resolveReplyMetadata = (thread: Thread, ev: MatrixEvent, eventId: string) 
   }
   const rels = ev.getUnsigned?.()?.['m.relations'];
   const bundledRaw = isRecord(rels) ? rels[RelationType.Replace] : undefined;
+  // Bundled edits can omit room_id, which the host content guard needs for roster trust.
   const bundled =
     isRecord(bundledRaw) &&
     typeof bundledRaw.event_id === 'string' &&
     bundledRaw.event_id &&
     (asFinite(bundledRaw.origin_server_ts) ?? 0) > 0
-      ? new MatrixEvent({ ...bundledRaw })
+      ? new MatrixEvent({ ...bundledRaw, room_id: thread.roomId })
       : undefined;
   if (bundled) raw.push(bundled);
 

@@ -242,6 +242,45 @@ describe('summarizeThreadUsage', () => {
     expect(getSafeUserId).not.toHaveBeenCalled();
   });
 
+  const setCustomAgentRoster = (
+    room: Room,
+    {
+      sender = CUSTOM_AGENT,
+      router = ROUTER,
+      routerLevel = 50,
+      listed = true,
+      membership,
+    }: {
+      sender?: string;
+      router?: string;
+      routerLevel?: number;
+      listed?: boolean;
+      membership?: string;
+    } = {}
+  ) => {
+    const state = (
+      type: string,
+      sender: string,
+      content: Record<string, unknown>,
+      state_key = ''
+    ) => new MatrixEvent({ type, sender, content, state_key, room_id: room.roomId });
+    room.currentState.setStateEvents([
+      state(EventType.RoomCreate, VIEWER, { creator: VIEWER, room_version: '11' }),
+      state(EventType.RoomPowerLevels, VIEWER, {
+        users: { [router]: routerLevel },
+        state_default: 50,
+      }),
+      state('io.mindroom.router', router, { user_id: router }),
+      state(
+        'io.mindroom.accounts',
+        router,
+        { accounts: listed ? [router, sender] : [router] },
+        router
+      ),
+      ...(membership ? [state(EventType.RoomMember, sender, { membership }, sender)] : []),
+    ]);
+  };
+
   it.each([
     { name: 'joined agent on the anchored roster', membership: 'join', trusted: true },
     { name: 'agent on the anchored roster with membership unloaded', trusted: true },
@@ -250,49 +289,50 @@ describe('summarizeThreadUsage', () => {
     { name: 'agent missing from the roster', listed: false },
     { name: 'listed agent on a foreign homeserver', sender: '@release_helper:other.example' },
     { name: 'listed agent who left the room', membership: 'leave' },
-  ])(
-    'checks custom agent trust: $name',
-    async ({
-      sender = CUSTOM_AGENT,
-      router = ROUTER,
-      routerLevel = 50,
-      listed = true,
-      membership,
-      trusted = false,
-    }) => {
-      const { room } = await createFixture([
-        makeEvent('$custom', sender, {
-          'io.mindroom.ai_run': { version: 1, cost: { usd: '0.27' } },
-        }),
-      ]);
-      const state = (
-        type: string,
-        sender: string,
-        content: Record<string, unknown>,
-        state_key = ''
-      ) => new MatrixEvent({ type, sender, content, state_key, room_id: room.roomId });
-      room.currentState.setStateEvents([
-        state(EventType.RoomCreate, VIEWER, { creator: VIEWER, room_version: '11' }),
-        state(EventType.RoomPowerLevels, VIEWER, {
-          users: { [router]: routerLevel },
-          state_default: 50,
-        }),
-        state('io.mindroom.router', router, { user_id: router }),
-        state(
-          'io.mindroom.accounts',
-          router,
-          { accounts: listed ? [router, sender] : [router] },
-          router
-        ),
-        ...(membership ? [state(EventType.RoomMember, sender, { membership }, sender)] : []),
-      ]);
+  ])('checks custom agent trust: $name', async (roster) => {
+    const { sender = CUSTOM_AGENT, trusted = false } = roster;
+    const { room } = await createFixture([
+      makeEvent('$custom', sender, {
+        'io.mindroom.ai_run': { version: 1, cost: { usd: '0.27' } },
+      }),
+    ]);
+    setCustomAgentRoster(room, roster);
 
-      expect(threadHasUsage(room, '$root')).toBe(trusted);
-      const summary = summarizeThreadUsage(room, '$root');
-      if (trusted) expect(summary?.totalCostUsd).toBe(0.27);
-      else expect(summary).toBeUndefined();
-    }
-  );
+    expect(threadHasUsage(room, '$root')).toBe(trusted);
+    const summary = summarizeThreadUsage(room, '$root');
+    if (trusted) expect(summary?.totalCostUsd).toBe(0.27);
+    else expect(summary).toBeUndefined();
+  });
+
+  it('keeps roster-trusted usage from a roomless bundled edit', async () => {
+    const { room, thread } = await createFixture([makeEvent('$custom', CUSTOM_AGENT, {})]);
+    setCustomAgentRoster(room, { membership: 'join' });
+    const edit = makeEdit(
+      '$final',
+      '$custom',
+      CUSTOM_AGENT,
+      { 'io.mindroom.ai_run': { version: 1, cost: { usd: '0.27' } } },
+      1_700_000_001_000
+    ).event;
+    delete edit.room_id;
+    // Only unsigned contains the final metadata; the SDK has not applied the edit.
+    const reply = thread.findEventById('$custom')!;
+    reply.setUnsigned({ 'm.relations': { 'm.replace': edit } });
+    expect(reply.replacingEvent()).toBeNull();
+
+    const getContent = MatrixEvent.prototype.getContent;
+    // The host guard isn't exported by the SDK. Model its stripping of metadata when the
+    // bundle has no room context, while keeping its edited text and relation readable.
+    vi.spyOn(MatrixEvent.prototype, 'getContent').mockImplementation(function (this: MatrixEvent) {
+      const content = getContent.call(this);
+      return this.getId() === '$final' && this.getRoomId() !== room.roomId
+        ? { ...content, 'm.new_content': { msgtype: 'm.text', body: '$final' } }
+        : content;
+    });
+
+    expect(summarizeThreadUsage(room, '$root')?.totalCostUsd).toBe(0.27);
+    expect(threadHasUsage(room, '$root')).toBe(true);
+  });
 
   it('sums micro-dollars + subagents, token breakdown, model recency, and latest clamped context', async () => {
     const { room } = await createFixture([
