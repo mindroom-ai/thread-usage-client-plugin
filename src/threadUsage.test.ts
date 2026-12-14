@@ -347,25 +347,33 @@ describe('summarizeThreadUsage', () => {
     });
   });
 
-  it('adds independent workflow charges from replies and silent runs, not to the subagent subtotal', async () => {
-    const { room } = await createFixture([
-      makeEvent('$reply', AGENT, {
-        'io.mindroom.ai_run': { version: 1, cost: { workflows_usd: '0.10' } },
-      }),
-    ]);
-    completeReferences([
-      silentAudit('$audit', AGENT, {
-        version: 1,
-        cost: { usd: '0.73', subagents_usd: '0.02', workflows_usd: '0.15' },
-      }),
-    ]);
-    expect(summarizeThreadUsage(room, '$root')).toMatchObject({
-      totalCostUsd: 1,
-      subagentsCostUsd: 0.02,
-      pricedReplyCount: 2,
-      costComplete: true,
-    });
-  });
+  it.each([false, true])(
+    'counts workflow spend separately and honors the reply cost_unknown flag (%s)',
+    async (costUnknown) => {
+      const { room } = await createFixture([
+        makeEvent('$reply', AGENT, {
+          'io.mindroom.ai_run': {
+            version: 1,
+            status: 'completed',
+            cost: { workflows_usd: '0.10' },
+            cost_unknown: costUnknown,
+          },
+        }),
+      ]);
+      completeReferences([
+        silentAudit('$audit', AGENT, {
+          version: 1,
+          cost: { usd: '0.73', subagents_usd: '0.02', workflows_usd: '0.15' },
+        }),
+      ]);
+      expect(summarizeThreadUsage(room, '$root')).toMatchObject({
+        totalCostUsd: 1,
+        subagentsCostUsd: 0.02,
+        pricedReplyCount: 2,
+        costComplete: !costUnknown,
+      });
+    }
+  );
 
   it('preserves native model and context order in the presence of an ignored silent run', async () => {
     const reply = (name: string, ts: number, input: number) =>

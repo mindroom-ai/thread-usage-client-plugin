@@ -379,7 +379,7 @@ export function summarizeThreadUsage(
     const workflowsUsd = asDecimal(cost?.workflows_usd);
     const runStatus = typeof aiRun?.status === 'string' ? aiRun.status.toLowerCase() : undefined;
     if (
-      (silent && aiRun?.cost_unknown === true) ||
+      aiRun?.cost_unknown === true ||
       (costUsd === undefined &&
         (silent ||
           (runStatus && UNKNOWN_COST_ENDINGS.has(runStatus)) ||
