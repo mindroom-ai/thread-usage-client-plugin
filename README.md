@@ -11,7 +11,7 @@
 
 A [MindRoom Chat](https://github.com/mindroom-ai/mindroom-chat) client plugin that shows per-thread AI **cost**, **tokens**, **models used**, and **context window fill** right on Compact thread cards and in thread details — with zero runtime dependencies and zero backend changes.
 
-At a glance on every AI thread card: `$1.42 · 420k · Opus 5.5 +1 · ◔ 64%` (with the context ring shifting to amber at `≥ 75%` and red at `≥ 90%`). Hover a card, open its thread menu, or hover the sidebar thread row to see the full breakdown.
+At a glance on a closed AI thread card: `≥ $1.42 · ≥ 420k · Opus 5.5 +1 · ◔ 64%` (with the context ring shifting to amber at `≥ 75%` and red at `≥ 90%`). Hover a card, open its thread menu, or hover the sidebar thread row to see the full breakdown.
 
 ## Screenshots
 
@@ -96,11 +96,11 @@ Toggling individual `show*` options hides them on the card while keeping the ful
 <summary><b>How it works &amp; partial history (≥)</b></summary>
 
 - **Data source:** Reads `io.mindroom.ai_run` (`version: 1`) metadata emitted by trusted MindRoom agents on the viewer's homeserver (skipping ignored users and redacted messages), including live streamed `m.replace` edits, server-bundled edits, encrypted-room decryptions, and bundled `thread.rootEvent` / `thread.replyToEvent` summaries on unopened threads.
-- **Silent checks:** Includes checks loaded in the live room timeline or by Chat while a thread is open, even if the thread has no AI replies. Checks loaded only by the open thread are released when it closes. The plugin never fetches additional history.
-- **Exact vs. lower-bound totals:** Exact figures require both full reply history back to the root and complete reference history for silent checks. A thread card can still show a lower bound after you close the thread. If a loaded silent check omits cost or token amounts, or a reply ends as `cancelled`, `error`, or `interrupted` without `cost.usd`, the affected total stays a lower bound. A silent check with `cost_unknown: true` contributes its known cost, but the cost total stays a lower bound.
+- **Silent runs:** Includes runs loaded in the live room timeline or by Chat while a thread is open, even if the thread has no AI replies. Runs loaded only by the open thread are released when it closes. The plugin never fetches additional history.
+- **Exact vs. lower-bound totals:** Exact figures require both full reply history back to the root and complete reference history for silent runs. A thread card can still show a lower bound after you close the thread. If a loaded silent run omits cost or token amounts, or a reply ends as `cancelled`, `error`, or `interrupted` without `cost.usd`, the affected total stays a lower bound. A silent run with `cost_unknown: true` contributes its known cost, but the cost total stays a lower bound.
   - Cards show lower bounds as `≥ $0.08` or `≥ 48k`; details say `At least $0.08` or `At least 48,000`. Lower bounds are floored at the displayed precision.
-- **Context &amp; latest model:** Reflect the most recent loaded reply or silent check that reported them.
-- **Low overhead:** All mounted cards in a room share a multiplexed Matrix room/client subscription. The badge and details share one subscription per thread to Chat’s loaded silent checks.
+- **Context &amp; latest model:** Reflect the most recent loaded reply or silent run that reported them.
+- **Low overhead:** All mounted cards in a room share a multiplexed Matrix room/client subscription. The badge and details share one subscription per thread to Chat’s loaded silent runs.
 
 </details>
 
