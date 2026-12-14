@@ -369,6 +369,10 @@ export function summarizeThreadUsage(
     const eventId = ev.getId();
     const silent = silentById.has(eventId);
     if (!eventId || (!silent && !isEligible(ev))) continue;
+    if (ev.isEncrypted() && (!ev.getClearContent() || ev.isDecryptionFailure())) {
+      unknownCost = true;
+      unknownTokens = true;
+    }
     const { aiRun, streamStatus } =
       !silent && thread
         ? resolveReplyMetadata(thread, ev, eventId)

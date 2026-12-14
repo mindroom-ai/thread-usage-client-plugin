@@ -7,6 +7,8 @@ import {
   Room,
   Thread,
 } from 'matrix-js-sdk';
+import { DecryptionError } from 'matrix-js-sdk/lib/common-crypto/CryptoBackend';
+import { DecryptionFailureCode } from 'matrix-js-sdk/lib/crypto-api';
 import { FeatureSupport } from 'matrix-js-sdk/lib/models/thread';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import * as matrixSdk from '@mindroom/client-sdk/matrix';
@@ -344,6 +346,68 @@ describe('summarizeThreadUsage', () => {
       context: { percentage: 64 },
       costComplete: false,
       tokensComplete: false,
+    });
+  });
+
+  it('keeps audit totals partial until a loaded encrypted reply is readable', async () => {
+    const { room, thread } = await createFixture([
+      makeEvent(
+        '$encrypted',
+        AGENT,
+        { algorithm: 'm.megolm.v1.aes-sha2', ciphertext: 'cipher' },
+        1_700_000_002_000,
+        EventType.RoomMessageEncrypted
+      ),
+    ]);
+    completeReferences([
+      silentAudit('$audit', AGENT, {
+        version: 1,
+        cost: { usd: '0.73' },
+        usage: { input_tokens: 54_000, output_tokens: 6_000 },
+      }),
+    ]);
+    const reply = thread.findEventById('$encrypted')!;
+    const summary = () => summarizeThreadUsage(room, '$root');
+    const partial = {
+      totalCostUsd: 0.73,
+      totalTokens: 60_000,
+      costComplete: false,
+      tokensComplete: false,
+    };
+    expect(summary()).toMatchObject(partial);
+
+    await reply.attemptDecryption({
+      decryptEvent: async () => {
+        throw new DecryptionError(
+          DecryptionFailureCode.MEGOLM_UNKNOWN_INBOUND_SESSION_ID,
+          'No key'
+        );
+      },
+    } as never);
+    expect(reply.isDecryptionFailure()).toBe(true);
+    expect(summary()).toMatchObject(partial);
+
+    await reply.attemptDecryption({
+      decryptEvent: async () => ({
+        clearEvent: {
+          type: EventType.RoomMessage,
+          content: {
+            msgtype: 'm.text',
+            body: 'Reply',
+            'io.mindroom.ai_run': {
+              version: 1,
+              cost: { usd: '1.42' },
+              usage: { input_tokens: 420_000 },
+            },
+          },
+        },
+      }),
+    } as never);
+    expect(summary()).toMatchObject({
+      totalCostUsd: 2.15,
+      totalTokens: 480_000,
+      costComplete: true,
+      tokensComplete: true,
     });
   });
 
