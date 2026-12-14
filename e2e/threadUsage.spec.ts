@@ -13,6 +13,7 @@ import {
   joinRoom,
   matrixFetch,
   registerAgentAccount,
+  type MatrixSession,
   sendRoomMessage,
   sendStateEvent,
 } from '@mindroom/e2e/matrix';
@@ -38,6 +39,7 @@ test.describe.configure({ mode: 'serial' });
 
 type Seed = {
   person: DisposableUser;
+  agent: MatrixSession;
   roomId: string;
   devRoot: string;
   warningRoot: string;
@@ -253,7 +255,7 @@ test.beforeAll(async () => {
     'm.relates_to': { rel_type: 'm.replace', event_id: streamedReplyId },
   });
 
-  seeded = { person, roomId, devRoot, warningRoot, plainRoot };
+  seeded = { person, agent, roomId, devRoot, warningRoot, plainRoot };
 });
 
 test.beforeEach(async () => {
@@ -275,8 +277,8 @@ test('shows quiet inline usage strips, warning context ring, and hover details i
 
   const devStrip = usageStrip(page, data.devRoot);
   await expect(devStrip).toBeVisible({ timeout: 30_000 });
-  await expect(devStrip.locator('[data-usage-cost]')).toHaveText(/^(?:≥ )?\$1\.42$/);
-  await expect(devStrip.locator('[data-usage-tokens]')).toHaveText(/^(?:≥ )?420k$/);
+  await expect(devStrip.locator('[data-usage-cost]')).toHaveText('≥ $1.42');
+  await expect(devStrip.locator('[data-usage-tokens]')).toHaveText('≥ 420k');
   await expect(devStrip.locator('[data-usage-model]')).toHaveText('Opus 5.5 +1');
   await expect(devStrip.locator('[data-usage-context]')).toHaveText('64%');
   await expect(devStrip.locator('[data-usage-context]')).toHaveAttribute(
@@ -285,8 +287,8 @@ test('shows quiet inline usage strips, warning context ring, and hover details i
   );
 
   const warnStrip = usageStrip(page, data.warningRoot);
-  await expect(warnStrip.locator('[data-usage-cost]')).toHaveText(/^(?:≥ )?\$0\.38$/);
-  await expect(warnStrip.locator('[data-usage-tokens]')).toHaveText(/^(?:≥ )?190k$/);
+  await expect(warnStrip.locator('[data-usage-cost]')).toHaveText('≥ $0.38');
+  await expect(warnStrip.locator('[data-usage-tokens]')).toHaveText('≥ 190k');
   await expect(warnStrip.locator('[data-usage-model]')).toHaveText('Sonnet 5.5');
   await expect(warnStrip.locator('[data-usage-context]')).toHaveText('88%');
   await expect(warnStrip.locator('[data-usage-context]')).toHaveAttribute(
@@ -332,11 +334,11 @@ test('shows quiet inline usage strips, warning context ring, and hover details i
     page.getByText('Mapped all webhook consumers and drafted the backoff schedule.')
   ).toBeVisible({ timeout: 30_000 });
 
-  // Returning to Compact view keeps the loaded history, so cost and tokens render exact (no ≥).
+  // The reply history stays loaded, but closing the thread releases reference coverage.
   await page.goBack();
   await expect(devStrip).toBeVisible({ timeout: 30_000 });
-  await expect(devStrip.locator('[data-usage-cost]')).toHaveText('$1.42');
-  await expect(devStrip.locator('[data-usage-tokens]')).toHaveText('420k');
+  await expect(devStrip.locator('[data-usage-cost]')).toHaveText('≥ $1.42');
+  await expect(devStrip.locator('[data-usage-tokens]')).toHaveText('≥ 420k');
   await expect(devStrip.locator('[data-usage-model]')).toHaveText('Opus 5.5 +1');
   await expect(devStrip.locator('[data-usage-context]')).toHaveText('64%');
 
@@ -344,10 +346,10 @@ test('shows quiet inline usage strips, warning context ring, and hover details i
   await card(page, data.devRoot).hover();
   await expect(hoverDetails).toBeVisible({ timeout: 10_000 });
   await expect(hoverDetails.locator('[data-usage-detail="cost"] .mrtu-detail-value')).toHaveText(
-    '$1.42'
+    'At least $1.42'
   );
   await expect(hoverDetails.locator('[data-usage-detail="tokens"] .mrtu-detail-value')).toHaveText(
-    '420,000'
+    'At least 420,000'
   );
   await expect(hoverDetails.locator('[data-usage-context-breakdown]')).toHaveText(
     '96k cached · 32k new'
@@ -379,6 +381,61 @@ test('keeps telemetry legible on a phone viewport in dark and light modes', asyn
   } finally {
     await context.close();
   }
+});
+
+test('counts a live silent check in the badge and hover details without opening the thread', async ({
+  page,
+}) => {
+  const data = seeded!;
+  await ensureThreadUsageEnabled(data.person);
+  await openCompactRoom(page, data);
+  const strip = usageStrip(page, data.devRoot);
+  await expect(strip.locator('[data-usage-cost]')).toHaveText('≥ $1.42');
+
+  const sendEvent = (type: string, content: Record<string, unknown>) =>
+    matrixFetch<{ event_id: string }>(
+      HOMESERVER,
+      `/rooms/${encodeURIComponent(data.roomId)}/send/${type}/${RUN}-${type}`,
+      { method: 'PUT', accessToken: data.agent.accessToken, body: JSON.stringify(content) }
+    );
+  const silent = { 'io.mindroom.silent_scheduled': true, 'io.mindroom.suppress_push': true };
+  const trigger = await sendEvent('io.mindroom.scheduled.trigger', silent);
+  const endedAt = Date.now();
+  await sendEvent('io.mindroom.scheduled.run', {
+    ...silent,
+    'm.relates_to': { rel_type: 'm.reference', event_id: data.devRoot },
+    'io.mindroom.scheduled_run': {
+      version: 1,
+      task_id: 'webhook-queue-health',
+      thread_id: data.devRoot,
+      trigger_event_id: trigger.event_id,
+      agent_name: `usage_dev_${RUN}`,
+      description: 'Webhook queue health check',
+      outcome: 'no_report',
+      started_at_ms: endedAt - 3200,
+      ended_at_ms: endedAt,
+    },
+    'io.mindroom.ai_run': {
+      version: 1,
+      status: 'completed',
+      model: { display_name: 'Gemini 4 Flash' },
+      cost: { usd: '0.73' },
+      usage: { input_tokens: 54_000, output_tokens: 6_000 },
+    },
+  });
+
+  await expect(strip.locator('[data-usage-cost]')).toHaveText('≥ $2.15');
+  await expect(strip.locator('[data-usage-tokens]')).toHaveText('≥ 480k');
+  await expect(strip.locator('[data-usage-model]')).toHaveText('Gemini 4 Flash +2');
+  await expect(strip.locator('[data-usage-context]')).toHaveText('64%');
+  await card(page, data.devRoot).hover();
+  const details = page.locator('[data-thread-card-details] [data-thread-usage-details]');
+  await expect(details.locator('[data-usage-detail="cost"] .mrtu-detail-value')).toHaveText(
+    'At least $2.15'
+  );
+  await expect(details.locator('[data-usage-detail="tokens"] .mrtu-detail-value')).toHaveText(
+    'At least 480,000'
+  );
 });
 
 test('shows custom-named agent usage live when the room publishes its roster', async ({ page }) => {
@@ -440,7 +497,7 @@ test('shows custom-named agent usage live when the room publishes its roster', a
     router.userId,
     { accounts: [agent.userId, router.userId] }
   );
-  await expect(strip.locator('[data-usage-cost]')).toHaveText(/^(?:≥ )?\$0\.27$/);
+  await expect(strip.locator('[data-usage-cost]')).toHaveText('≥ $0.27');
   await card(page, rootId).hover();
   const hoverDetails = page.locator('[data-thread-card-details] [data-thread-usage-details]');
   await expect(hoverDetails).toBeVisible();

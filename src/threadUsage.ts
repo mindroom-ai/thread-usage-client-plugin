@@ -15,7 +15,9 @@ import {
   type Thread,
 } from 'matrix-js-sdk';
 import {
+  getLoadedThreadSilentRuns,
   isRoomMindroomAgent,
+  subscribeLoadedThreadSilentRuns,
   useAgentTrustVersion,
   useMatrixClient,
 } from '@mindroom/client-sdk/matrix';
@@ -24,6 +26,7 @@ import { clampContextPercentage, formatModelLabel } from './format';
 export const PLUGIN_ID = 'thread-usage';
 const AI_RUN_KEY = 'io.mindroom.ai_run';
 const STREAM_STATUS_KEY = 'io.mindroom.stream_status';
+const SILENT_RUN_TYPE = 'io.mindroom.scheduled.run';
 const IGNORED_USERS_EVENT = 'm.ignored_user_list';
 const MICROS_PER_USD = 1_000_000;
 const DECIMAL_STRING = /^\d+(\.\d+)?(e[-+]?\d+)?$/i;
@@ -150,6 +153,8 @@ const isReactionOrEdit = (ev: MatrixEvent): boolean =>
   matchesEnum(ev.getType(), EventType.Reaction) ||
   matchesEnum(ev.getRelation()?.rel_type, RelationType.Annotation) ||
   matchesEnum(ev.getRelation()?.rel_type, RelationType.Replace);
+
+const isSilentRun = (ev: MatrixEvent): boolean => ev.getType() === SILENT_RUN_TYPE;
 
 const contentLayers = (content: Record<string, unknown>) =>
   isRecord(content['m.new_content']) ? [content['m.new_content'], content] : [content];
@@ -304,11 +309,18 @@ export function summarizeThreadUsage(
   isUserIgnored?: (userId: string) => boolean
 ): ThreadUsageSummary | undefined {
   const thread = room.getThread(threadId);
-  if (!thread) return undefined;
-
-  const { events, oldest } = collectThreadEvents(thread);
-  const tokensComplete =
-    thread.initialEventsFetched === true &&
+  const { events: native = [], oldest } = thread ? collectThreadEvents(thread) : {};
+  const silentRuns = getLoadedThreadSilentRuns(room, threadId);
+  const silentById = new Map(silentRuns.events.map((ev) => [ev.getId(), ev]));
+  // Only the SDK projection validates audit targets. A Thread may hold unrelated custom events.
+  const events = native.filter((ev) => !isSilentRun(ev) && !silentById.has(ev.getId()));
+  if (silentById.size > 0) {
+    events.push(...silentById.values());
+    events.sort((a, b) => a.getTs() - b.getTs());
+  }
+  const historyComplete =
+    silentRuns.complete &&
+    thread?.initialEventsFetched === true &&
     oldest?.getEvents()[0]?.getId() === thread.id &&
     typeof oldest.getPaginationToken(Direction.Backward) !== 'string';
 
@@ -318,6 +330,7 @@ export function summarizeThreadUsage(
     totalTokensSum = 0,
     tokenReplyCount = 0;
   let unknownCost = false;
+  let unknownTokens = false;
   let latestContext: ThreadContextUsage | undefined;
   const tokenCounts: TokenCounts = {};
   const seenModels = new Set<string>();
@@ -328,14 +341,19 @@ export function summarizeThreadUsage(
     const sender = ev.getSender() ?? '';
     if (!isRoomMindroomAgent(room, sender) || isUserIgnored?.(sender)) continue;
 
-    const { aiRun, streamStatus } = resolveReplyMetadata(thread, ev, eventId);
+    const silent = silentById.has(eventId);
+    const { aiRun, streamStatus } =
+      !silent && thread
+        ? resolveReplyMetadata(thread, ev, eventId)
+        : { aiRun: getAiRun(ev.getContent()), streamStatus: undefined };
     const cost = isRecord(aiRun?.cost) ? aiRun.cost : undefined;
     const costUsd = asDecimal(cost?.usd);
     const subUsd = asDecimal(cost?.subagents_usd);
     const runStatus = typeof aiRun?.status === 'string' ? aiRun.status.toLowerCase() : undefined;
     if (
       costUsd === undefined &&
-      ((runStatus && UNKNOWN_COST_ENDINGS.has(runStatus)) ||
+      (silent ||
+        (runStatus && UNKNOWN_COST_ENDINGS.has(runStatus)) ||
         (streamStatus && UNKNOWN_COST_ENDINGS.has(streamStatus)))
     )
       unknownCost = true;
@@ -345,12 +363,16 @@ export function summarizeThreadUsage(
       subagentsMicros += sub;
       pricedReplyCount += 1;
     }
+    const usage = isRecord(aiRun?.usage) ? aiRun.usage : undefined;
+    if (
+      silent &&
+      ((asFinite(usage?.uncached_input_tokens) ?? asFinite(usage?.input_tokens) ?? -1) < 0 ||
+        (asFinite(usage?.output_tokens) ?? -1) < 0)
+    )
+      unknownTokens = true;
     if (!aiRun) continue;
 
-    const replyTokens = addReplyTokens(
-      isRecord(aiRun.usage) ? aiRun.usage : undefined,
-      tokenCounts
-    );
+    const replyTokens = addReplyTokens(usage, tokenCounts);
     if (replyTokens > 0) {
       totalTokensSum += replyTokens;
       tokenReplyCount += 1;
@@ -375,8 +397,8 @@ export function summarizeThreadUsage(
     tokenReplyCount,
     models,
     context: latestContext,
-    costComplete: tokensComplete && !unknownCost,
-    tokensComplete,
+    costComplete: historyComplete && !unknownCost,
+    tokensComplete: historyComplete && !unknownTokens,
   };
 }
 
@@ -395,6 +417,7 @@ const sameSummary = (a: ThreadUsageSummary | undefined, b: ThreadUsageSummary | 
 type ThreadChannel = {
   listeners: Set<() => void>;
   dirty: boolean;
+  stopSilentRuns?: () => void;
   cached?: {
     trustVersion: number;
     ignoreSource: MatrixClient | undefined;
@@ -435,6 +458,7 @@ const findTargetThread = (
   if (bus.channels.has(targetId)) return targetId;
   const target = room.findEventById?.(targetId);
   if (target) {
+    if (isSilentRun(target)) return null; // The SDK projection owns audit updates.
     if (target.threadRootId)
       return bus.channels.has(target.threadRootId) ? target.threadRootId : null;
     if (!matchesEnum(target.getType(), EventType.RoomMessageEncrypted)) return null;
@@ -470,6 +494,7 @@ const routeEvent = (
   ev: MatrixEvent,
   opts?: { timelineThreadId?: string; checkSelf?: boolean; fallbackAll?: boolean }
 ) => {
+  if (isSilentRun(ev)) return;
   const direct = opts?.timelineThreadId ?? ev.threadRootId;
   if (direct) {
     notifyThread(bus, direct);
@@ -557,14 +582,18 @@ const subscribeThread = (
   fn: () => void
 ): (() => void) => {
   const bus = busOf(room);
-  const ch = bus.channels.get(threadId) ?? { listeners: new Set(), dirty: true };
+  const ch: ThreadChannel = bus.channels.get(threadId) ?? { listeners: new Set(), dirty: true };
   bus.channels.set(threadId, ch);
   ch.listeners.add(fn);
   attachListeners(room, bus, mx ?? room.client);
+  ch.stopSilentRuns ??= subscribeLoadedThreadSilentRuns(room, threadId, () =>
+    notifyThread(bus, threadId)
+  );
   return () => {
     ch.listeners.delete(fn);
     if (ch.listeners.size > 0) return;
     bus.channels.delete(threadId);
+    ch.stopSilentRuns?.();
     if (bus.channels.size === 0) {
       bus.stopRoom?.();
       bus.stopClient?.();
