@@ -347,13 +347,80 @@ describe('summarizeThreadUsage', () => {
     });
   });
 
+  it('adds independent workflow charges from replies and silent runs, not to the subagent subtotal', async () => {
+    const { room } = await createFixture([
+      makeEvent('$reply', AGENT, {
+        'io.mindroom.ai_run': { version: 1, cost: { workflows_usd: '0.10' } },
+      }),
+    ]);
+    completeReferences([
+      silentAudit('$audit', AGENT, {
+        version: 1,
+        cost: { usd: '0.73', subagents_usd: '0.02', workflows_usd: '0.15' },
+      }),
+    ]);
+    expect(summarizeThreadUsage(room, '$root')).toMatchObject({
+      totalCostUsd: 1,
+      subagentsCostUsd: 0.02,
+      pricedReplyCount: 2,
+      costComplete: true,
+    });
+  });
+
+  it('preserves native model and context order in the presence of an ignored silent run', async () => {
+    const reply = (name: string, ts: number, input: number) =>
+      makeEvent(
+        `$${name}`,
+        AGENT,
+        {
+          'io.mindroom.ai_run': {
+            version: 1,
+            model: { display_name: name },
+            context: { input_tokens: input, window_tokens: 100 },
+          },
+        },
+        ts
+      );
+    const { room, thread } = await createFixture([
+      reply('First', 1_700_000_002_000, 40),
+      reply('Last', 1_700_000_003_000, 60),
+    ]);
+    // Skew the timestamps without changing the native timeline order.
+    vi.spyOn(thread.findEventById('$Last')!, 'getTs').mockReturnValue(1_700_000_001_000);
+    const ignored = '@mindroom_audit:example.org';
+    const isIgnored = (id: string) => id === ignored;
+    completeReferences();
+    const before = summarizeThreadUsage(room, '$root', isIgnored);
+    expect(before).toMatchObject({ models: ['Last', 'First'], context: { percentage: 60 } });
+    completeReferences([silentAudit('$ignored', ignored, { version: 1 })]);
+    expect(summarizeThreadUsage(room, '$root', isIgnored)).toEqual(before);
+  });
+
   it.each([
-    ['0', 0, true, true],
-    [undefined, 0, false, true],
-    ['0', undefined, true, false],
+    ['zero counters', '0', { uncached_input_tokens: 0 }, 15, true],
+    ['omitted zero output', '0', { uncached_input_tokens: 20 }, 35, true],
+    [
+      'aggregate input with cache reads',
+      '0',
+      { input_tokens: 20, cache_read_tokens: 15 },
+      35,
+      true,
+    ],
+    ['cache reads without a split', '0', { cache_read_tokens: 20, output_tokens: 5 }, 40, false],
+    ['missing usage', '0', undefined, 15, false],
+    ['timings only', '0', { duration: '1.5' }, 15, false],
+    ['malformed output', '0', { input_tokens: 20, output_tokens: '5' }, 35, false],
+    [
+      'malformed cache reads',
+      '0',
+      { uncached_input_tokens: 20, output_tokens: 5, cache_read_tokens: '8' },
+      40,
+      false,
+    ],
+    ['missing primary cost', undefined, { uncached_input_tokens: 0, output_tokens: 5 }, 20, true],
   ])(
-    'handles silent check usd=%s and output=%s independently',
-    async (usd, output, costComplete, tokensComplete) => {
+    'handles silent check usage with %s',
+    async (_name, usd, usage, totalTokens, tokensComplete) => {
       const { room } = await createFixture([
         makeEvent('$reply', AGENT, {
           'io.mindroom.ai_run': {
@@ -364,13 +431,13 @@ describe('summarizeThreadUsage', () => {
         }),
       ]);
       completeReferences([
-        silentAudit('$audit', AGENT, {
-          version: 1,
-          cost: { usd, subagents_usd: '0.02' },
-          usage: { input_tokens: 0, output_tokens: output },
-        }),
+        silentAudit('$audit', AGENT, { version: 1, cost: { usd, subagents_usd: '0.02' }, usage }),
       ]);
-      expect(summarizeThreadUsage(room, '$root')).toMatchObject({ costComplete, tokensComplete });
+      expect(summarizeThreadUsage(room, '$root')).toMatchObject({
+        totalTokens,
+        costComplete: usd !== undefined,
+        tokensComplete,
+      });
     }
   );
 

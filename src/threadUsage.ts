@@ -79,6 +79,8 @@ const matchesEnum = <T extends string>(v: string | undefined, expected: T): v is
   v === String(expected);
 const asFinite = (v: unknown): number | undefined =>
   typeof v === 'number' && Number.isFinite(v) ? v : undefined;
+const isTokenCount = (v: unknown): v is number =>
+  typeof v === 'number' && Number.isSafeInteger(v) && v >= 0;
 const asDecimal = (v: unknown): number | undefined => {
   const n = asFinite(typeof v === 'string' && DECIMAL_STRING.test(v) ? Number(v) : v);
   return n !== undefined && n >= 0 ? n : undefined;
@@ -249,30 +251,47 @@ const resolveReplyMetadata = (thread: Thread, ev: MatrixEvent, eventId: string) 
   return { aiRun, streamStatus };
 };
 
+const hasCompleteTokenUsage = (usage: Record<string, unknown> | undefined): boolean => {
+  if (!usage) return false;
+  const {
+    input_tokens: input,
+    uncached_input_tokens: uncached,
+    output_tokens: output,
+    cache_read_tokens: reads,
+    cache_write_tokens: writes,
+  } = usage;
+  // The backend omits zero counters, but cache counts alone cannot establish total input.
+  return (
+    [input, uncached, output, reads, writes].every((v) => v === undefined || isTokenCount(v)) &&
+    (input !== undefined || uncached !== undefined || (output !== undefined && !reads && !writes))
+  );
+};
+
 const addReplyTokens = (
   usage: Record<string, unknown> | undefined,
-  totals: TokenCounts
+  totals: TokenCounts,
+  includePartialCache: boolean
 ): number => {
   if (!usage) return 0;
   let added = 0;
   const add = (kind: TokenKind, v: unknown) => {
-    const n = asFinite(v);
-    if (n !== undefined && n > 0) {
-      totals[kind] = (totals[kind] ?? 0) + n;
-      added += n;
+    if (isTokenCount(v) && v > 0) {
+      totals[kind] = (totals[kind] ?? 0) + v;
+      added += v;
     }
   };
-  const uncached = asFinite(usage.uncached_input_tokens);
-  if (uncached === undefined) add('input', usage.input_tokens);
-  else {
+  const uncached = usage.uncached_input_tokens;
+  if (!isTokenCount(uncached)) {
+    if (isTokenCount(usage.input_tokens)) add('input', usage.input_tokens);
+    else if (includePartialCache) add('cacheRead', usage.cache_read_tokens);
+  } else {
     add('cacheRead', usage.cache_read_tokens);
-    const cacheWrite = asFinite(usage.cache_write_tokens);
-    if (cacheWrite === undefined) add('newInput', uncached);
+    const cacheWrite = usage.cache_write_tokens;
+    if (!isTokenCount(cacheWrite)) add('newInput', uncached);
     else {
-      const clamped = Math.max(0, uncached);
-      const writes = Math.min(Math.max(0, cacheWrite), clamped);
+      const writes = Math.min(cacheWrite, uncached);
       add('cacheWrite', writes);
-      add('notCached', clamped - writes);
+      add('notCached', uncached - writes);
     }
   }
   add('output', usage.output_tokens);
@@ -311,11 +330,22 @@ export function summarizeThreadUsage(
   const thread = room.getThread(threadId);
   const { events: native = [], oldest } = thread ? collectThreadEvents(thread) : {};
   const silentRuns = getLoadedThreadSilentRuns(room, threadId);
+  const isEligible = (ev: MatrixEvent) => {
+    const sender = ev.getSender() ?? '';
+    return (
+      !!ev.getId() &&
+      !ev.isRedacted() &&
+      !isReactionOrEdit(ev) &&
+      isRoomMindroomAgent(room, sender) &&
+      !isUserIgnored?.(sender)
+    );
+  };
   const silentById = new Map(silentRuns.events.map((ev) => [ev.getId(), ev]));
+  const silentEvents = [...silentById.values()].filter(isEligible);
   // Only the SDK projection validates audit targets. A Thread may hold unrelated custom events.
   const events = native.filter((ev) => !isSilentRun(ev) && !silentById.has(ev.getId()));
-  if (silentById.size > 0) {
-    events.push(...silentById.values());
+  if (silentEvents.length > 0) {
+    events.push(...silentEvents);
     events.sort((a, b) => a.getTs() - b.getTs());
   }
   const historyComplete =
@@ -337,11 +367,8 @@ export function summarizeThreadUsage(
 
   for (const ev of events) {
     const eventId = ev.getId();
-    if (!eventId || ev.isRedacted() || isReactionOrEdit(ev)) continue;
-    const sender = ev.getSender() ?? '';
-    if (!isRoomMindroomAgent(room, sender) || isUserIgnored?.(sender)) continue;
-
     const silent = silentById.has(eventId);
+    if (!eventId || (!silent && !isEligible(ev))) continue;
     const { aiRun, streamStatus } =
       !silent && thread
         ? resolveReplyMetadata(thread, ev, eventId)
@@ -349,6 +376,7 @@ export function summarizeThreadUsage(
     const cost = isRecord(aiRun?.cost) ? aiRun.cost : undefined;
     const costUsd = asDecimal(cost?.usd);
     const subUsd = asDecimal(cost?.subagents_usd);
+    const workflowsUsd = asDecimal(cost?.workflows_usd);
     const runStatus = typeof aiRun?.status === 'string' ? aiRun.status.toLowerCase() : undefined;
     if (
       (silent && aiRun?.cost_unknown === true) ||
@@ -358,22 +386,20 @@ export function summarizeThreadUsage(
           (streamStatus && UNKNOWN_COST_ENDINGS.has(streamStatus))))
     )
       unknownCost = true;
-    if (costUsd !== undefined || subUsd !== undefined) {
-      const sub = subUsd !== undefined ? Math.round(subUsd * MICROS_PER_USD) : 0;
-      totalMicros += (costUsd !== undefined ? Math.round(costUsd * MICROS_PER_USD) : 0) + sub;
+    if (costUsd !== undefined || subUsd !== undefined || workflowsUsd !== undefined) {
+      const sub = Math.round((subUsd ?? 0) * MICROS_PER_USD);
+      totalMicros +=
+        Math.round((costUsd ?? 0) * MICROS_PER_USD) +
+        sub +
+        Math.round((workflowsUsd ?? 0) * MICROS_PER_USD);
       subagentsMicros += sub;
       pricedReplyCount += 1;
     }
     const usage = isRecord(aiRun?.usage) ? aiRun.usage : undefined;
-    if (
-      silent &&
-      ((asFinite(usage?.uncached_input_tokens) ?? asFinite(usage?.input_tokens) ?? -1) < 0 ||
-        (asFinite(usage?.output_tokens) ?? -1) < 0)
-    )
-      unknownTokens = true;
+    if (silent && !hasCompleteTokenUsage(usage)) unknownTokens = true;
     if (!aiRun) continue;
 
-    const replyTokens = addReplyTokens(usage, tokenCounts);
+    const replyTokens = addReplyTokens(usage, tokenCounts, silent);
     if (replyTokens > 0) {
       totalTokensSum += replyTokens;
       tokenReplyCount += 1;
