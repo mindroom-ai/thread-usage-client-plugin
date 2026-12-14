@@ -351,10 +351,11 @@ export function summarizeThreadUsage(
     const subUsd = asDecimal(cost?.subagents_usd);
     const runStatus = typeof aiRun?.status === 'string' ? aiRun.status.toLowerCase() : undefined;
     if (
-      costUsd === undefined &&
-      (silent ||
-        (runStatus && UNKNOWN_COST_ENDINGS.has(runStatus)) ||
-        (streamStatus && UNKNOWN_COST_ENDINGS.has(streamStatus)))
+      (silent && aiRun?.cost_unknown === true) ||
+      (costUsd === undefined &&
+        (silent ||
+          (runStatus && UNKNOWN_COST_ENDINGS.has(runStatus)) ||
+          (streamStatus && UNKNOWN_COST_ENDINGS.has(streamStatus))))
     )
       unknownCost = true;
     if (costUsd !== undefined || subUsd !== undefined) {

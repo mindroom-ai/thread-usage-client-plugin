@@ -212,17 +212,17 @@ describe('ThreadCardUsage, ThreadUsageDetails, and room event multiplexer', () =
 
   it('updates a mounted badge and details from late detached runs and coverage-only publications', async () => {
     const { client, room } = createRoom();
-    const aiRun = (usd: string, input: number) => ({
+    const aiRun = (usd: number, input: number) => ({
       version: 1,
       cost: { usd },
       usage: { input_tokens: input, output_tokens: 0 },
     });
     await addThread(client, room, '$target', [
-      msg('$reply', AGENT, { 'io.mindroom.ai_run': aiRun('1.42', 420_000) }),
+      msg('$reply', AGENT, { 'io.mindroom.ai_run': aiRun(1.42, 420_000) }),
     ]);
     // Simulate the existing loader publishing detached events; they are not in Matrix timelines.
     const audit = new MatrixEvent({
-      ...msg('$audit', AGENT, { 'io.mindroom.ai_run': aiRun('0.73', 60_000) }).event,
+      ...msg('$audit', AGENT, { 'io.mindroom.ai_run': aiRun(0.73, 60_000) }).event,
       type: 'io.mindroom.scheduled.run',
     });
     const reads = vi
@@ -260,6 +260,20 @@ describe('ThreadCardUsage, ThreadUsageDetails, and room event multiplexer', () =
     await publish([audit], true);
     expect(cost()).toBe('$2.15');
     expect(tokens()).toBe('480,000');
+
+    const partialCostAudit = new MatrixEvent({
+      ...msg('$partial_cost_audit', AGENT, {
+        'io.mindroom.ai_run': { ...aiRun(0.31, 20_000), cost_unknown: true },
+      }).event,
+      type: 'io.mindroom.scheduled.run',
+    });
+    await publish([audit, partialCostAudit], true);
+    expect(cost()).toBe('≥ $2.46');
+    expect(
+      container.querySelector('[data-usage-detail="cost"] .mrtu-detail-value')?.textContent
+    ).toBe('At least $2.46');
+    expect(tokens()).toBe('500,000');
+
     await publish([], false);
     expect(cost()).toBe('≥ $1.42');
     expect(tokens()).toBe('At least 420,000');
