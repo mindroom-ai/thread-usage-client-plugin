@@ -143,7 +143,7 @@ describe('ThreadCardUsage, ThreadUsageDetails, and room event multiplexer', () =
     const { room, setRoster } = await createCustomAgentThread();
     setRoster(true);
     const { container } = await renderCustomUsage(room);
-    expect(container.querySelector('[data-usage-cost]')?.textContent).toBe('$0.27');
+    expect(container.querySelector('[data-usage-cost]')?.textContent).toBe('≥ $0.27');
     expect(container.querySelector('[data-usage-detail="cost"]')?.textContent).toContain('$0.27');
   });
 
@@ -177,7 +177,7 @@ describe('ThreadCardUsage, ThreadUsageDetails, and room event multiplexer', () =
         listeners.forEach((notify) => notify());
       });
     await publishRoster(true);
-    expect(container.querySelector('[data-usage-cost]')?.textContent).toBe('$0.27');
+    expect(container.querySelector('[data-usage-cost]')?.textContent).toBe('≥ $0.27');
     expect(container.querySelector('[data-usage-detail="cost"]')?.textContent).toContain('$0.27');
 
     await publishRoster(false);
@@ -195,7 +195,7 @@ describe('ThreadCardUsage, ThreadUsageDetails, and room event multiplexer', () =
       plugin,
       client,
     });
-    expect(card.container.querySelector('[data-usage-cost]')?.textContent).toBe('$0.10');
+    expect(card.container.querySelector('[data-usage-cost]')?.textContent).toBe('≥ $0.10');
 
     const otherClient = createClient({ baseUrl: 'https://example.org', userId: VIEWER });
     vi.spyOn(otherClient, 'isUserIgnored').mockImplementation((userId) => userId === AGENT);
@@ -208,6 +208,77 @@ describe('ThreadCardUsage, ThreadUsageDetails, and room event multiplexer', () =
       }
     );
     expect(details.container.querySelector('[data-thread-usage-details]')).toBeNull();
+  });
+
+  it('updates a mounted badge and details from late detached runs and coverage-only publications', async () => {
+    const { client, room } = createRoom();
+    const aiRun = (usd: number, input: number) => ({
+      version: 1,
+      cost: { usd },
+      usage: { input_tokens: input, output_tokens: 0 },
+    });
+    await addThread(client, room, '$target', [
+      msg('$reply', AGENT, { 'io.mindroom.ai_run': aiRun(1.42, 420_000) }),
+    ]);
+    // Simulate the existing loader publishing detached events; they are not in Matrix timelines.
+    const audit = new MatrixEvent({
+      ...msg('$audit', AGENT, { 'io.mindroom.ai_run': aiRun(0.73, 60_000) }).event,
+      type: 'io.mindroom.scheduled.run',
+    });
+    const reads = vi
+      .spyOn(matrixSdk, 'getLoadedThreadSilentRuns')
+      .mockReturnValue({ events: [], complete: false });
+    const listeners = new Set<() => void>();
+    vi.spyOn(matrixSdk, 'subscribeLoadedThreadSilentRuns').mockImplementation(
+      (_room, _id, listener) => {
+        listeners.add(listener);
+        return () => {
+          listeners.delete(listener);
+        };
+      }
+    );
+    const { container, unmount } = await renderPluginComponent(
+      <>
+        <ThreadCardUsage room={room} threadId="$target" />
+        <ThreadUsageDetails room={room} threadId="$target" />
+      </>,
+      { id: PLUGIN_ID, plugin, client }
+    );
+    const cost = () => container.querySelector('[data-usage-cost]')?.textContent;
+    const tokens = () =>
+      container.querySelector('[data-usage-detail="tokens"] .mrtu-detail-value')?.textContent;
+    expect(listeners.size).toBe(1);
+    expect(cost()).toBe('≥ $1.42');
+    const publish = (events: readonly MatrixEvent[], complete: boolean) =>
+      act(async () => {
+        reads.mockReturnValue({ events, complete });
+        listeners.forEach((listener) => listener());
+      });
+    await publish([audit], false);
+    expect(cost()).toBe('≥ $2.15');
+    expect(tokens()).toBe('At least 480,000');
+    await publish([audit], true);
+    expect(cost()).toBe('$2.15');
+    expect(tokens()).toBe('480,000');
+
+    const partialCostAudit = new MatrixEvent({
+      ...msg('$partial_cost_audit', AGENT, {
+        'io.mindroom.ai_run': { ...aiRun(0.31, 20_000), cost_unknown: true },
+      }).event,
+      type: 'io.mindroom.scheduled.run',
+    });
+    await publish([audit, partialCostAudit], true);
+    expect(cost()).toBe('≥ $2.46');
+    expect(
+      container.querySelector('[data-usage-detail="cost"] .mrtu-detail-value')?.textContent
+    ).toBe('At least $2.46');
+    expect(tokens()).toBe('500,000');
+
+    await publish([], false);
+    expect(cost()).toBe('≥ $1.42');
+    expect(tokens()).toBe('At least 420,000');
+    unmount();
+    expect(listeners.size).toBe(0);
   });
 
   it('renders quiet Option B strip with config toggles and zero interactive controls', async () => {
@@ -253,7 +324,7 @@ describe('ThreadCardUsage, ThreadUsageDetails, and room event multiplexer', () =
     );
     const strip = container.querySelector('.mrtu-card-strip');
     expect(strip).not.toBeNull();
-    expect(strip?.textContent).toBe('$1.42·420k·Opus 5.5 +1·64%');
+    expect(strip?.textContent).toBe('≥ $1.42·≥ 420k·Opus 5.5 +1·64%');
     expect(container.querySelector('[data-usage-severity="normal"]')).not.toBeNull();
     expect(container.querySelectorAll('button, a, [tabindex]')).toHaveLength(0);
     unmount();
@@ -268,7 +339,7 @@ describe('ThreadCardUsage, ThreadUsageDetails, and room event multiplexer', () =
         config: { showTokens: false, showModels: false },
       }
     );
-    expect(toggled.querySelector('.mrtu-card-strip')?.textContent).toBe('$1.42·64%');
+    expect(toggled.querySelector('.mrtu-card-strip')?.textContent).toBe('≥ $1.42·64%');
     unmountToggled();
 
     // On phones, condense to the two highest-signal segments (cost + context ring) so the strip fits.
@@ -276,7 +347,7 @@ describe('ThreadCardUsage, ThreadUsageDetails, and room event multiplexer', () =
       <ThreadCardUsage room={room} threadId="$t1" />,
       { id: PLUGIN_ID, plugin, client, screenSize: 'Mobile' }
     );
-    expect(phone.querySelector('.mrtu-card-strip')?.textContent).toBe('$1.42·64%');
+    expect(phone.querySelector('.mrtu-card-strip')?.textContent).toBe('≥ $1.42·64%');
     unmountPhone();
 
     // When cost is toggled off on a phone, fall back to tokens + context.
@@ -284,7 +355,7 @@ describe('ThreadCardUsage, ThreadUsageDetails, and room event multiplexer', () =
       <ThreadCardUsage room={room} threadId="$t1" />,
       { id: PLUGIN_ID, plugin, client, screenSize: 'Mobile', config: { showCost: false } }
     );
-    expect(phoneFallback.querySelector('.mrtu-card-strip')?.textContent).toBe('420k·64%');
+    expect(phoneFallback.querySelector('.mrtu-card-strip')?.textContent).toBe('≥ 420k·64%');
   });
 
   it('renders lower-bound prefixes on partial history and warning/critical context rings', async () => {
@@ -415,7 +486,7 @@ describe('ThreadCardUsage, ThreadUsageDetails, and room event multiplexer', () =
     expect(container.querySelector('[data-thread-usage-details]')).not.toBeNull();
     expect(getByText('At least $0.84')).toBeTruthy();
     expect(getByText('+$0.34 subagents')).toBeTruthy();
-    expect(getByText('420,000')).toBeTruthy();
+    expect(getByText('At least 420,000')).toBeTruthy();
     expect(getByText('280k cached · 40k write · 50k uncached · 50k out')).toBeTruthy();
     expect(getByText('Opus 5.5, Sonnet 5.5')).toBeTruthy();
     expect(container.querySelector('[data-usage-detail="context"]')?.textContent).toContain(
@@ -535,7 +606,7 @@ describe('ThreadCardUsage, ThreadUsageDetails, and room event multiplexer', () =
     expect(signedOut.querySelector('[data-thread-usage-details]')).toBeNull();
   });
 
-  it('multiplexes 25 mounted cards onto <=1 room & client listener per event, updates live, and cleans up', async () => {
+  it('shares room and client listeners across 25 cards, routes live updates, and cleans up', async () => {
     const { client, room } = createRoom();
     const ids = Array.from({ length: 25 }, (_, i) => `$card_${i}`);
     for (const id of ids) {
@@ -575,14 +646,15 @@ describe('ThreadCardUsage, ThreadUsageDetails, and room event multiplexer', () =
       { id: PLUGIN_ID, plugin, client }
     );
 
-    expect(room.listenerCount(RoomEvent.Timeline) - baseRoom.timeline).toBe(1);
-    expect(room.listenerCount(RoomEvent.Redaction) - baseRoom.redaction).toBe(1);
-    expect(room.listenerCount(RoomEvent.TimelineReset) - baseRoom.reset).toBe(1);
+    // One shared set for the plugin, one for the SDK's loaded silent-run projection.
+    expect(room.listenerCount(RoomEvent.Timeline) - baseRoom.timeline).toBe(2);
+    expect(room.listenerCount(RoomEvent.Redaction) - baseRoom.redaction).toBe(2);
+    expect(room.listenerCount(RoomEvent.TimelineReset) - baseRoom.reset).toBe(2);
     expect(room.listenerCount(ThreadEvent.New) - baseRoom.threadNew).toBe(1);
     expect(room.listenerCount(ThreadEvent.Update) - baseRoom.update).toBe(1);
     expect(room.listenerCount(ThreadEvent.NewReply) - baseRoom.newReply).toBe(1);
     expect(room.listenerCount(ThreadEvent.Delete) - baseRoom.threadDelete).toBe(1);
-    expect(client.listenerCount(MatrixEventEvent.Decrypted) - baseClient.decrypted).toBe(1);
+    expect(client.listenerCount(MatrixEventEvent.Decrypted) - baseClient.decrypted).toBe(2);
     expect(client.listenerCount(MatrixEventEvent.Replaced) - baseClient.replaced).toBe(1);
     expect(client.listenerCount(ClientEvent.AccountData) - baseClient.accountData).toBe(1);
     // No redundant per-thread listeners are attached.
@@ -605,10 +677,10 @@ describe('ThreadCardUsage, ThreadUsageDetails, and room event multiplexer', () =
       firstThread.emit(ThreadEvent.Update, firstThread);
     });
     expect(container.querySelector('[data-card="$card_0"] [data-usage-cost]')?.textContent).toBe(
-      '$0.35'
+      '≥ $0.35'
     );
     expect(container.querySelector('[data-card="$card_1"] [data-usage-cost]')?.textContent).toBe(
-      '$0.10'
+      '≥ $0.10'
     );
 
     // Live m.replace edit arriving via RoomEvent.Timeline updates the targeted thread card.
@@ -633,7 +705,7 @@ describe('ThreadCardUsage, ThreadUsageDetails, and room event multiplexer', () =
       });
     });
     expect(container.querySelector('[data-card="$card_0"] [data-usage-cost]')?.textContent).toBe(
-      '$0.60'
+      '≥ $0.60'
     );
 
     // Unrelated main-timeline m.replace edit short-circuits without scanning all 25 threads.
@@ -673,7 +745,7 @@ describe('ThreadCardUsage, ThreadUsageDetails, and room event multiplexer', () =
       client.emit(MatrixEventEvent.Replaced, r2);
     });
     expect(container.querySelector('[data-card="$card_0"] [data-usage-cost]')?.textContent).toBe(
-      '$0.85'
+      '≥ $0.85'
     );
 
     // Live MatrixEventEvent.Decrypted on client updates an encrypted thread reply once decrypted.
@@ -708,7 +780,7 @@ describe('ThreadCardUsage, ThreadUsageDetails, and room event multiplexer', () =
       client.emit(MatrixEventEvent.Decrypted, encReply);
     });
     expect(container.querySelector('[data-card="$card_1"] [data-usage-cost]')?.textContent).toBe(
-      '$0.40'
+      '≥ $0.40'
     );
 
     // When a decrypted event's target thread cannot be resolved yet, subscribed threads still refresh.
@@ -740,7 +812,7 @@ describe('ThreadCardUsage, ThreadUsageDetails, and room event multiplexer', () =
       client.emit(MatrixEventEvent.Decrypted, unresolvedDecrypted);
     });
     expect(container.querySelector('[data-card="$card_2"] [data-usage-cost]')?.textContent).toBe(
-      '$0.55'
+      '≥ $0.55'
     );
 
     // Live ClientEvent.AccountData (m.ignored_user_list) refreshes ignored-user filtering immediately.
@@ -764,7 +836,7 @@ describe('ThreadCardUsage, ThreadUsageDetails, and room event multiplexer', () =
       );
     });
     expect(container.querySelector('[data-card="$card_0"] [data-usage-cost]')?.textContent).toBe(
-      '$0.85'
+      '≥ $0.85'
     );
 
     // Live redaction arriving via RoomEvent.Redaction drops the redacted reply's cost.
@@ -781,8 +853,41 @@ describe('ThreadCardUsage, ThreadUsageDetails, and room event multiplexer', () =
       room.emit(RoomEvent.Redaction, redactionEv, room, '$card_0');
     });
     expect(container.querySelector('[data-card="$card_0"] [data-usage-cost]')?.textContent).toBe(
-      '$0.10'
+      '≥ $0.10'
     );
+
+    const audit = new MatrixEvent({
+      ...msg('$audit', AGENT, {
+        'm.relates_to': { rel_type: RelationType.Reference, event_id: '$card_0' },
+        'io.mindroom.scheduled_run': {
+          version: 1,
+          task_id: 'audit',
+          agent_name: 'dev',
+          outcome: 'no_report',
+          thread_id: '$card_0',
+          trigger_event_id: '$trigger',
+          started_at_ms: 1000,
+          ended_at_ms: 2000,
+        },
+        'io.mindroom.ai_run': { version: 1, cost: { usd: '0.73' } },
+      }).event,
+      type: 'io.mindroom.scheduled.run',
+    });
+    const reads = vi.spyOn(matrixSdk, 'getLoadedThreadSilentRuns');
+    const cardCost = () =>
+      container.querySelector('[data-card="$card_0"] [data-usage-cost]')?.textContent;
+    await act(async () => {
+      room.getUnfilteredTimelineSet().addLiveEvent(audit, { addToState: false });
+      client.emit(MatrixEventEvent.Decrypted, audit);
+    });
+    expect(cardCost()).toBe('≥ $0.83');
+    const auditRedaction = new MatrixEvent({ ...redactionEv.event, redacts: '$audit' });
+    await act(async () => {
+      audit.makeRedacted(auditRedaction, room);
+      room.emit(RoomEvent.Redaction, auditRedaction, room);
+    });
+    expect(cardCost()).toBe('≥ $0.10');
+    expect(new Set(reads.mock.calls.map(([, id]) => id))).toEqual(new Set(['$card_0']));
 
     unmount();
     expect(room.listenerCount(RoomEvent.Timeline) - baseRoom.timeline).toBe(0);

@@ -2,7 +2,7 @@
 
 [![License](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 [![CI](https://github.com/mindroom-ai/thread-usage-client-plugin/actions/workflows/ci.yml/badge.svg)](https://github.com/mindroom-ai/thread-usage-client-plugin/actions/workflows/ci.yml)
-[![Client SDK](https://img.shields.io/badge/MindRoom%20Chat%20SDK-79-blue)](https://github.com/mindroom-ai/mindroom-chat/blob/main/docs/client-plugins.md)
+[![Client SDK](https://img.shields.io/badge/MindRoom%20Chat%20SDK-86-blue)](https://github.com/mindroom-ai/mindroom-chat/blob/main/docs/client-plugins.md)
 
 <picture>
   <source media="(prefers-reduced-motion: no-preference)" srcset="https://raw.githubusercontent.com/mindroom-ai/mindroom/main/assets/logo/logo-mark-animated.svg" />
@@ -11,7 +11,7 @@
 
 A [MindRoom Chat](https://github.com/mindroom-ai/mindroom-chat) client plugin that shows per-thread AI **cost**, **tokens**, **models used**, and **context window fill** right on Compact thread cards and in thread details — with zero runtime dependencies and zero backend changes.
 
-At a glance on every AI thread card: `$1.42 · 420k · Opus 5.5 +1 · ◔ 64%` (with the context ring shifting to amber at `≥ 75%` and red at `≥ 90%`). Hover a card, open its thread menu, or hover the sidebar thread row to see the full breakdown.
+At a glance on a closed AI thread card: `≥ $1.42 · ≥ 420k · Opus 5.5 +1 · ◔ 64%` (with the context ring shifting to amber at `≥ 75%` and red at `≥ 90%`). Hover a card, open its thread menu, or hover the sidebar thread row to see the full breakdown.
 
 ## Screenshots
 
@@ -25,8 +25,8 @@ At a glance on every AI thread card: `$1.42 · 420k · Opus 5.5 +1 · ◔ 64%` (
 
 ## Why it's useful
 
-- **Spot expensive threads before opening them:** Total spend (including subagents) and token volume sit quietly in the card's metadata row without extra pill clutter.
-- **See context pressure across a whole room:** A micro progress ring shows how full the latest reply's context window is, turning amber at `≥ 75%` and red at `≥ 90%` so you know which threads are nearing compaction.
+- **Spot expensive threads before opening them:** Total spend (including subagents and workflows) and token volume sit quietly in the card's metadata row without extra pill clutter.
+- **See context pressure across a whole room:** A micro progress ring shows how full the latest reported context window is, turning amber at `≥ 75%` and red at `≥ 90%` so you know which threads are nearing compaction.
 - **Know which models worked on a thread:** Shows the latest model plus `+N` when multiple models contributed, with the full list in thread details.
 - **Mobile-ready & unobtrusive:** On phone viewports, cards condense to cost and context fill (`≥ $1.42 · ◔ 64%`) so they fit cleanly beside avatars, reply counts, and the menu button. Human-only threads show nothing.
 - **Clean example plugin template:** Demonstrates `threadCardBadges`, `threadDetails`, `usePluginConfig`, `useScreenSize`, theme-safe styling across all 23 MindRoom Chat palettes, and live Matrix event subscriptions with zero runtime dependencies.
@@ -56,7 +56,7 @@ docker build -f docker/Dockerfile \
   -t mindroom-chat .
 ```
 
-To bundle multiple plugins together, separate their paths with commas (for example, `pull-request-client-plugin` and `thread-usage-client-plugin`). Requires MindRoom Chat client SDK `79` or later.
+To bundle multiple plugins together, separate their paths with commas (for example, `pull-request-client-plugin` and `thread-usage-client-plugin`). Requires MindRoom Chat client SDK `86` or later.
 
 ### 2. Configure in `config.json` (optional)
 
@@ -96,11 +96,11 @@ Toggling individual `show*` options hides them on the card while keeping the ful
 <summary><b>How it works &amp; partial history (≥)</b></summary>
 
 - **Data source:** Reads `io.mindroom.ai_run` (`version: 1`) metadata emitted by trusted MindRoom agents on the viewer's homeserver (skipping ignored users and redacted messages), including live streamed `m.replace` edits, server-bundled edits, encrypted-room decryptions, and bundled `thread.rootEvent` / `thread.replyToEvent` summaries on unopened threads.
-- **Exact vs. lower-bound totals:** Threads in a room overview may not have every older page loaded in memory yet, and a reply that ended as `cancelled`, `error`, or `interrupted` may omit `cost.usd`.
-  - When full thread history back to the root is loaded and every terminal reply has known cost, totals render as exact figures (`$1.42`, `420k`).
-  - Otherwise, cost and token totals render as lower bounds (`≥ $0.08` on cards, `At least $0.08` in details; `≥ 48k`), floored at the displayed precision so a lower bound never claims more than was counted.
-- **Context &amp; latest model:** Always reflect the latest agent reply that reported them, even on unopened threads.
-- **Low overhead:** All mounted cards in a room share a single multiplexed Matrix room/client event subscription, keeping listener counts bounded regardless of how many threads are visible.
+- **Silent runs:** Includes runs loaded in the live room timeline or by Chat while a thread is open, even if the thread has no AI replies. Runs loaded only by the open thread are released when it closes. The plugin never fetches additional history.
+- **Exact vs. lower-bound totals:** Exact figures require both full reply history back to the root and complete reference history for silent runs. A thread card can still show a lower bound after you close the thread. A silent run with missing cost or `cost_unknown: true` keeps the cost total a lower bound, but any known spend still counts. Missing or incomplete token reports on silent runs keep the token total a lower bound. A reply ending as `cancelled`, `error`, or `interrupted` without `cost.usd` also keeps the cost total a lower bound.
+  - Cards show lower bounds as `≥ $0.08` or `≥ 48k`; details say `At least $0.08` or `At least 48,000`. Lower bounds are floored at the displayed precision.
+- **Context &amp; latest model:** Reflect the most recent loaded reply or silent run that reported them.
+- **Low overhead:** All mounted cards in a room share a multiplexed Matrix room/client subscription. The badge and details share one subscription per thread to Chat’s loaded silent runs.
 
 </details>
 

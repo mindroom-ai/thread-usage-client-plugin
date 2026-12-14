@@ -7,8 +7,11 @@ import {
   Room,
   Thread,
 } from 'matrix-js-sdk';
+import { DecryptionError } from 'matrix-js-sdk/lib/common-crypto/CryptoBackend';
+import { DecryptionFailureCode } from 'matrix-js-sdk/lib/crypto-api';
 import { FeatureSupport } from 'matrix-js-sdk/lib/models/thread';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import * as matrixSdk from '@mindroom/client-sdk/matrix';
 import {
   clampContextPercentage,
   contextSeverity,
@@ -69,6 +72,29 @@ const makeEdit = (
       ...topExtra,
     },
     ts
+  );
+
+const silentAudit = (id: string, sender: string, aiRun: object, ts?: number, target = '$root') =>
+  makeEvent(
+    id,
+    sender,
+    {
+      'm.relates_to': { rel_type: RelationType.Reference, event_id: target },
+      'io.mindroom.silent_scheduled': true,
+      'io.mindroom.scheduled_run': {
+        version: 1,
+        task_id: 'audit',
+        agent_name: 'dev',
+        outcome: 'no_report',
+        thread_id: target,
+        trigger_event_id: '$trigger',
+        started_at_ms: 1000,
+        ended_at_ms: 2000,
+      },
+      'io.mindroom.ai_run': aiRun,
+    },
+    ts,
+    'io.mindroom.scheduled.run'
   );
 
 describe('format helpers', () => {
@@ -163,6 +189,10 @@ describe('summarizeThreadUsage', () => {
     vi.restoreAllMocks();
   });
 
+  const completeReferences = (events: readonly MatrixEvent[] = []) => {
+    vi.spyOn(matrixSdk, 'getLoadedThreadSilentRuns').mockReturnValue({ events, complete: true });
+  };
+
   const createFixture = async (
     replies: MatrixEvent[],
     { fetched = true, rootSender = VIEWER, rootExtra = {} } = {}
@@ -241,6 +271,247 @@ describe('summarizeThreadUsage', () => {
     expect(threadHasUsage(signedOutRoom, '$root')).toBe(false);
     expect(getSafeUserId).not.toHaveBeenCalled();
   });
+
+  it('shows trusted room-live audit-only usage without creating a native thread or making requests', () => {
+    const client = createClient({ baseUrl: 'https://example.org', userId: VIEWER });
+    const room = new Room(ROOM_ID, client, VIEWER);
+    client.store.storeRoom(room);
+    const requests = vi.spyOn(client.http, 'authedRequest');
+    const decrypt = vi.spyOn(client, 'decryptEventIfNeeded');
+    const aiRun = {
+      version: 1,
+      cost: { usd: '0.73' },
+      usage: { input_tokens: 54_000, output_tokens: 6_000 },
+    };
+    const audit = silentAudit('$audit', AGENT, aiRun);
+    const addLive = (ev: MatrixEvent) =>
+      room.getUnfilteredTimelineSet().addLiveEvent(ev, { addToState: false });
+    addLive(makeEvent('$root', VIEWER, {}));
+    addLive(silentAudit('$foreign', FOREIGN_AGENT, aiRun));
+    addLive(audit);
+    expect(threadHasUsage(room, '$root')).toBe(true);
+    expect(room.getThread('$root')).toBeNull();
+    expect(summarizeThreadUsage(room, '$root')).toMatchObject({
+      totalCostUsd: 0.73,
+      totalTokens: 60_000,
+      costComplete: false,
+      tokensComplete: false,
+    });
+    expect(summarizeThreadUsage(room, '$root', (id) => id === AGENT)).toBeUndefined();
+    audit.makeRedacted(new MatrixEvent({ type: EventType.RoomRedaction, sender: VIEWER }), room);
+    expect(threadHasUsage(room, '$root')).toBe(false);
+    expect(requests).not.toHaveBeenCalled();
+    expect(decrypt).not.toHaveBeenCalled();
+  });
+
+  it('counts an overlapping audit once, excludes unprojected audits, and uses chronological recency', async () => {
+    const run = {
+      version: 1,
+      model: { display_name: 'Audit model' },
+      context: { input_tokens: 40, window_tokens: 100 },
+      cost: { usd: '0.73' },
+      usage: { input_tokens: 54_000, output_tokens: 6_000 },
+    };
+    const audit = silentAudit('$overlap', AGENT, run, 1_700_000_001_000);
+    const { room } = await createFixture([
+      makeEvent(
+        '$reply',
+        AGENT,
+        {
+          'io.mindroom.ai_run': {
+            ...run,
+            model: { display_name: 'Reply model' },
+            context: { input_tokens: 64, window_tokens: 100 },
+            cost: { usd: '1.42' },
+            usage: { input_tokens: 400_000, output_tokens: 20_000 },
+          },
+        },
+        1_700_000_002_000
+      ),
+      audit,
+      silentAudit('$wrong_target', AGENT, run, 1_700_000_003_000, '$other'),
+      makeEvent(
+        '$malformed',
+        AGENT,
+        { 'io.mindroom.ai_run': run },
+        1_700_000_004_000,
+        'io.mindroom.scheduled.run'
+      ),
+    ]);
+    room.getUnfilteredTimelineSet().addLiveEvent(audit, { addToState: false });
+    expect(summarizeThreadUsage(room, '$root')).toMatchObject({
+      totalCostUsd: 2.15,
+      totalTokens: 480_000,
+      models: ['Reply model', 'Audit model'],
+      context: { percentage: 64 },
+      costComplete: false,
+      tokensComplete: false,
+    });
+  });
+
+  it('keeps audit totals partial until a loaded encrypted reply is readable', async () => {
+    const { room, thread } = await createFixture([
+      makeEvent(
+        '$encrypted',
+        AGENT,
+        { algorithm: 'm.megolm.v1.aes-sha2', ciphertext: 'cipher' },
+        1_700_000_002_000,
+        EventType.RoomMessageEncrypted
+      ),
+    ]);
+    completeReferences([
+      silentAudit('$audit', AGENT, {
+        version: 1,
+        cost: { usd: '0.73' },
+        usage: { input_tokens: 54_000, output_tokens: 6_000 },
+      }),
+    ]);
+    const reply = thread.findEventById('$encrypted')!;
+    const summary = () => summarizeThreadUsage(room, '$root');
+    const partial = {
+      totalCostUsd: 0.73,
+      totalTokens: 60_000,
+      costComplete: false,
+      tokensComplete: false,
+    };
+    expect(summary()).toMatchObject(partial);
+
+    await reply.attemptDecryption({
+      decryptEvent: async () => {
+        throw new DecryptionError(
+          DecryptionFailureCode.MEGOLM_UNKNOWN_INBOUND_SESSION_ID,
+          'No key'
+        );
+      },
+    } as never);
+    expect(reply.isDecryptionFailure()).toBe(true);
+    expect(summary()).toMatchObject(partial);
+
+    await reply.attemptDecryption({
+      decryptEvent: async () => ({
+        clearEvent: {
+          type: EventType.RoomMessage,
+          content: {
+            msgtype: 'm.text',
+            body: 'Reply',
+            'io.mindroom.ai_run': {
+              version: 1,
+              cost: { usd: '1.42' },
+              usage: { input_tokens: 420_000 },
+            },
+          },
+        },
+      }),
+    } as never);
+    expect(summary()).toMatchObject({
+      totalCostUsd: 2.15,
+      totalTokens: 480_000,
+      costComplete: true,
+      tokensComplete: true,
+    });
+  });
+
+  it.each([false, true])(
+    'counts workflow spend separately and honors the reply cost_unknown flag (%s)',
+    async (costUnknown) => {
+      const { room } = await createFixture([
+        makeEvent('$reply', AGENT, {
+          'io.mindroom.ai_run': {
+            version: 1,
+            status: 'completed',
+            cost: { workflows_usd: '0.10' },
+            cost_unknown: costUnknown,
+          },
+        }),
+      ]);
+      completeReferences([
+        silentAudit('$audit', AGENT, {
+          version: 1,
+          cost: { usd: '0.73', subagents_usd: '0.02', workflows_usd: '0.15' },
+        }),
+      ]);
+      expect(summarizeThreadUsage(room, '$root')).toMatchObject({
+        totalCostUsd: 1,
+        subagentsCostUsd: 0.02,
+        pricedReplyCount: 2,
+        costComplete: !costUnknown,
+      });
+    }
+  );
+
+  it('preserves native model and context order in the presence of an ignored silent run', async () => {
+    const reply = (name: string, ts: number, input: number) =>
+      makeEvent(
+        `$${name}`,
+        AGENT,
+        {
+          'io.mindroom.ai_run': {
+            version: 1,
+            model: { display_name: name },
+            context: { input_tokens: input, window_tokens: 100 },
+          },
+        },
+        ts
+      );
+    const { room, thread } = await createFixture([
+      reply('First', 1_700_000_002_000, 40),
+      reply('Last', 1_700_000_003_000, 60),
+    ]);
+    // Skew the timestamps without changing the native timeline order.
+    vi.spyOn(thread.findEventById('$Last')!, 'getTs').mockReturnValue(1_700_000_001_000);
+    const ignored = '@mindroom_audit:example.org';
+    const isIgnored = (id: string) => id === ignored;
+    completeReferences();
+    const before = summarizeThreadUsage(room, '$root', isIgnored);
+    expect(before).toMatchObject({ models: ['Last', 'First'], context: { percentage: 60 } });
+    completeReferences([silentAudit('$ignored', ignored, { version: 1 })]);
+    expect(summarizeThreadUsage(room, '$root', isIgnored)).toEqual(before);
+  });
+
+  it.each([
+    ['zero counters', '0', { uncached_input_tokens: 0 }, 15, true],
+    ['omitted zero output', '0', { uncached_input_tokens: 20 }, 35, true],
+    [
+      'aggregate input with cache reads',
+      '0',
+      { input_tokens: 20, cache_read_tokens: 15 },
+      35,
+      true,
+    ],
+    ['cache reads without a split', '0', { cache_read_tokens: 20, output_tokens: 5 }, 40, false],
+    ['missing usage', '0', undefined, 15, false],
+    ['timings only', '0', { duration: '1.5' }, 15, false],
+    ['malformed output', '0', { input_tokens: 20, output_tokens: '5' }, 35, false],
+    [
+      'malformed cache reads',
+      '0',
+      { uncached_input_tokens: 20, output_tokens: 5, cache_read_tokens: '8' },
+      40,
+      false,
+    ],
+    ['missing primary cost', undefined, { uncached_input_tokens: 0, output_tokens: 5 }, 20, true],
+  ])(
+    'handles silent check usage with %s',
+    async (_name, usd, usage, totalTokens, tokensComplete) => {
+      const { room } = await createFixture([
+        makeEvent('$reply', AGENT, {
+          'io.mindroom.ai_run': {
+            version: 1,
+            cost: { usd: '0.1' },
+            usage: { input_tokens: 10, output_tokens: 5 },
+          },
+        }),
+      ]);
+      completeReferences([
+        silentAudit('$audit', AGENT, { version: 1, cost: { usd, subagents_usd: '0.02' }, usage }),
+      ]);
+      expect(summarizeThreadUsage(room, '$root')).toMatchObject({
+        totalTokens,
+        costComplete: usd !== undefined,
+        tokensComplete,
+      });
+    }
+  );
 
   const setCustomAgentRoster = (
     room: Room,
@@ -335,6 +606,7 @@ describe('summarizeThreadUsage', () => {
   });
 
   it('sums micro-dollars + subagents, token breakdown, model recency, and latest clamped context', async () => {
+    completeReferences();
     const { room } = await createFixture([
       makeEvent('$r1', AGENT, {
         'io.mindroom.ai_run': {
@@ -418,6 +690,7 @@ describe('summarizeThreadUsage', () => {
   it.each(['cancelled', 'error', 'interrupted'])(
     'marks costComplete false when a %s reply lacks cost.usd',
     async (status) => {
+      completeReferences();
       const { room } = await createFixture([
         makeEvent('$r1', AGENT, {
           'io.mindroom.ai_run': { version: 1, status: 'completed', cost: { usd: '0.08' } },
@@ -434,6 +707,7 @@ describe('summarizeThreadUsage', () => {
   );
 
   it('checks both aiRun.status and streamStatus against unknown-cost endings when contradictory', async () => {
+    completeReferences();
     const { room } = await createFixture([
       makeEvent('$r1', AGENT, {
         'io.mindroom.ai_run': { version: 1, status: 'completed', cost: { usd: '0.12' } },
@@ -461,6 +735,7 @@ describe('summarizeThreadUsage', () => {
   });
 
   it('walks linked older timelines and tracks partial vs complete history flags', async () => {
+    completeReferences();
     const { room, thread, root } = await createFixture(
       [
         makeEvent('$new', AGENT, {
