@@ -105,7 +105,7 @@ Toggling individual `show*` options hides them on the card while keeping the ful
   For replies without an explicit `cost_unknown` flag, an own price (including zero) is known.
   With neither the flag nor an own price, positive billable usage or a reply ending as `cancelled`, `error`, or `interrupted` makes spend a lower bound, even if ordinary child receipts are priced.
   Reasoning, total, and audio counters alone do not make spend a lower bound.
-  A priced direct workflow has no separate lead-model charge, even on a cost-cap error.
+  A priced direct workflow has no separate lead-model charge, but unflagged legacy workflow receipts in `subagents_usd` remain a lower bound after cancellation, interruption, or error.
   An explicit `cost_unknown` flag overrides reply inference; a silent run without its own price still makes spend a lower bound.
   If no price was reported for any run or receipt, cost is omitted rather than shown as zero.
 - **Reported tokens:** Token totals reflect the reported input and output counts and their cache breakdown, not an estimate from the conversation text.

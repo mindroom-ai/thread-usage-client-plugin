@@ -280,24 +280,69 @@ describe('ThreadCardUsage, ThreadUsageDetails, and room event multiplexer', () =
   });
 
   it.each([
-    { priceField: 'workflows_usd', uncertainty: {}, label: '$0.000017' },
-    { priceField: 'subagents_usd', uncertainty: {}, label: '$0.000017' },
-    { priceField: 'workflows_usd', uncertainty: { cost_unknown: true }, label: '≥ $0.000017' },
+    { name: 'modern cost cap', cost: { workflows_usd: '0.000017' }, label: '$0.000017' },
+    {
+      name: 'legacy error (cost cap or timeout)',
+      cost: { subagents_usd: '0.000017' },
+      label: '≥ $0.000017',
+    },
+    {
+      name: 'legacy completed',
+      cost: { subagents_usd: '0.000017' },
+      status: 'completed',
+      label: '$0.000017',
+    },
+    {
+      name: 'legacy Stop after a partial child report',
+      cost: { subagents_usd: '0.000022' },
+      status: 'cancelled',
+      label: '≥ $0.000022',
+    },
+    {
+      name: 'legacy interrupted stream',
+      cost: { subagents_usd: '0.000022' },
+      streamStatus: 'interrupted',
+      label: '≥ $0.000022',
+    },
+    {
+      name: 'legacy Stop with an explicit exact price flag',
+      cost: { subagents_usd: '0.000022' },
+      status: 'cancelled',
+      costUnknown: false,
+      label: '$0.000022',
+    },
+    {
+      name: 'modern Stop with verified complete pricing',
+      cost: { workflows_usd: '0.000017' },
+      status: 'cancelled',
+      label: '$0.000017',
+    },
+    {
+      name: 'modern Stop with an explicitly incomplete receipt',
+      cost: { workflows_usd: '0.000017' },
+      status: 'cancelled',
+      costUnknown: true,
+      label: '≥ $0.000017',
+    },
   ])(
-    'shows $label for a cost-capped direct workflow reporting $priceField',
-    async ({ priceField, uncertainty, label }) => {
+    'shows $label for a direct workflow: $name',
+    async ({ cost, status, streamStatus, costUnknown, label }) => {
+      const partialChild = cost.subagents_usd === '0.000022';
       const { client, room } = createRoom();
       const rootId = '$workflow';
       await addThread(client, room, rootId, [
         msg('$report', AGENT, {
           'io.mindroom.ai_run': {
             version: 1,
-            status: 'error',
+            status: status ?? 'error',
             workflow_run_id: 'sample-workflow',
-            cost: { [priceField]: '0.000017' },
-            ...uncertainty,
-            usage: { input_tokens: 11, output_tokens: 3 },
+            cost,
+            ...(costUnknown !== undefined && { cost_unknown: costUnknown }),
+            usage: partialChild
+              ? { input_tokens: 14, output_tokens: 4 }
+              : { input_tokens: 11, output_tokens: 3 },
           },
+          ...(streamStatus && { 'io.mindroom.stream_status': streamStatus }),
         }),
       ]);
       vi.spyOn(matrixSdk, 'getLoadedThreadSilentRuns').mockReturnValue({
@@ -319,7 +364,7 @@ describe('ThreadCardUsage, ThreadUsageDetails, and room event multiplexer', () =
       ).toBe(label.replace('≥ ', 'At least '));
       expect(
         container.querySelector('[data-usage-detail="tokens"] .mrtu-detail-value')?.textContent
-      ).toBe('14');
+      ).toBe(partialChild ? '18' : '14');
     }
   );
 

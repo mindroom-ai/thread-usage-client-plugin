@@ -397,23 +397,22 @@ export function summarizeThreadUsage(
     const workflowsUsd = asDecimal(cost?.workflows_usd);
     const usage = isRecord(aiRun?.usage) ? aiRun.usage : undefined;
     const runStatus = typeof aiRun?.status === 'string' ? aiRun.status.toLowerCase() : undefined;
-    // A direct workflow has no lead-model charge, even when its priced ledger reaches a cost cap.
-    // Older workflow replies reported that ledger in subagents_usd.
+    const endedEarly =
+      (runStatus && UNKNOWN_COST_ENDINGS.has(runStatus)) ||
+      (streamStatus && UNKNOWN_COST_ENDINGS.has(streamStatus));
+    // A direct workflow has no lead-model charge. Legacy ledgers could price partial child calls
+    // without flagging them, and their error status does not distinguish a cost cap from a timeout.
     const workflowId = aiRun?.workflow_run_id;
     const pricedDirectWorkflow =
       typeof workflowId === 'string' &&
       workflowId.length > 0 &&
-      (workflowsUsd ?? subUsd) !== undefined;
+      (workflowsUsd !== undefined || (subUsd !== undefined && !endedEarly));
     const costUnknown = aiRun?.cost_unknown;
     if (
       (silent && costUsd === undefined) ||
       (typeof costUnknown === 'boolean'
         ? costUnknown
-        : costUsd === undefined &&
-          !pricedDirectWorkflow &&
-          ((runStatus && UNKNOWN_COST_ENDINGS.has(runStatus)) ||
-            (streamStatus && UNKNOWN_COST_ENDINGS.has(streamStatus)) ||
-            hasBillableUsage(usage)))
+        : costUsd === undefined && !pricedDirectWorkflow && (endedEarly || hasBillableUsage(usage)))
     )
       unknownCost = true;
     if (costUsd !== undefined || subUsd !== undefined || workflowsUsd !== undefined) {
