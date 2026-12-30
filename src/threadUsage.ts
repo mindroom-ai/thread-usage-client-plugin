@@ -401,9 +401,9 @@ export function summarizeThreadUsage(
     const workflowsUsd = asDecimal(cost?.workflows_usd);
     const usage = isRecord(aiRun?.usage) ? aiRun.usage : undefined;
     const runStatus = typeof aiRun?.status === 'string' ? aiRun.status.toLowerCase() : undefined;
-    // A direct workflow reports ledger tokens and their price together, with no lead-model charge.
+    // A direct workflow has no lead-model charge; older replies reported its ledger in subagents_usd.
     const pricedDirectWorkflow =
-      typeof aiRun?.workflow_run_id === 'string' && workflowsUsd !== undefined;
+      typeof aiRun?.workflow_run_id === 'string' && (workflowsUsd ?? subUsd) !== undefined;
     if (
       aiRun?.cost_unknown === true ||
       (costUsd === undefined &&
