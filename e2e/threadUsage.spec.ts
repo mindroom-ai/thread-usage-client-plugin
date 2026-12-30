@@ -18,6 +18,7 @@ import {
   sendStateEvent,
 } from '@mindroom/e2e/matrix';
 import { setRoomCompact } from '@mindroom/e2e/roomViewSwitch';
+import { openThreadCardMenu } from '@mindroom/e2e/threadCardMenu';
 
 // End-to-end verification of `thread-usage-client-plugin` (Option B: quiet inline telemetry strip
 // + micro context ring on Compact thread cards, plus read-only `threadDetails` hover breakdown).
@@ -503,3 +504,78 @@ test('shows custom-named agent usage live when the room publishes its roster', a
   await expect(hoverDetails).toBeVisible();
   await expect(hoverDetails).toContainText('$0.27');
 });
+
+for (const narrow of [false, true]) {
+  test(`distinguishes unpriced usage from explicit zero in an open thread (${narrow ? 'narrow' : 'desktop'})`, async ({
+    page,
+  }) => {
+    const data = seeded!;
+    const rootId = await sendRoomMessage(HOMESERVER, data.person.accessToken, data.roomId, {
+      msgtype: 'm.text',
+      body: 'Plan a sample data import',
+    });
+    const send = (content: Record<string, unknown>) =>
+      sendRoomMessage(HOMESERVER, data.agent.accessToken, data.roomId, content);
+    const unpriced = {
+      version: 1,
+      status: 'completed',
+      usage: { input_tokens: 400, output_tokens: 100 },
+    };
+    await send(
+      threadReply(rootId, 'Prepared the column mappings.', {
+        'io.mindroom.ai_run': {
+          ...unpriced,
+          cost: { usd: '0.25' },
+          usage: { input_tokens: 700 },
+          model: { display_name: 'Sample Model' },
+          context: { input_tokens: 700, window_tokens: 1_000 },
+        },
+      })
+    );
+    const replyBody = 'Checked the sample rows.';
+    const unpricedId = await send(
+      threadReply(rootId, replyBody, { 'io.mindroom.ai_run': unpriced })
+    );
+
+    await page.setViewportSize(narrow ? PHONE : { width: 1920, height: 1080 });
+    await ensureThreadUsageEnabled(data.person);
+    await openCompactRoom(page, data);
+    if (narrow) {
+      await card(page, rootId).click();
+    } else {
+      const menu = await openThreadCardMenu(page, rootId);
+      await menu.getByRole('menuitem', { name: 'Open in second column' }).click();
+    }
+    const thread = narrow
+      ? page.getByTestId('thread-column')
+      : page.getByTestId('second-thread-panel');
+    await expect(thread.getByText(replyBody, { exact: true })).toBeVisible();
+    const banner = thread.locator('[data-thread-context-banner]');
+    await banner.getByRole('button', { name: 'Thread options', exact: true }).click();
+    const details = page
+      .getByRole('menu', { name: 'Thread options' })
+      .locator('[data-thread-usage-details]');
+    const cost = details.locator('[data-usage-detail="cost"] .mrtu-detail-value');
+    const tokens = details.locator('[data-usage-detail="tokens"] .mrtu-detail-value');
+    const badge = usageStrip(page, rootId).locator('[data-usage-cost]');
+
+    // The full token total proves reply and reference coverage while the thread stays open.
+    await expect(tokens).toHaveText('1,200');
+    await expect(cost).toHaveText('At least $0.25');
+    if (!narrow) await expect(badge).toHaveText('≥ $0.25');
+
+    await send({
+      msgtype: 'm.text',
+      body: `* ${replyBody}`,
+      'm.new_content': {
+        msgtype: 'm.text',
+        body: replyBody,
+        'io.mindroom.ai_run': { ...unpriced, cost: { usd: '0' } },
+      },
+      'm.relates_to': { rel_type: 'm.replace', event_id: unpricedId },
+    });
+    await expect(cost).toHaveText('$0.25');
+    if (!narrow) await expect(badge).toHaveText('$0.25');
+    await expect(tokens).toHaveText('1,200');
+  });
+}

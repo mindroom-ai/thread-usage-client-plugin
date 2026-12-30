@@ -420,6 +420,7 @@ describe('summarizeThreadUsage', () => {
             version: 1,
             status: 'completed',
             cost: { workflows_usd: '0.10' },
+            usage: { input_tokens: 0, uncached_input_tokens: 0, duration: 7 },
             cost_unknown: costUnknown,
           },
         }),
@@ -435,6 +436,73 @@ describe('summarizeThreadUsage', () => {
         subagentsCostUsd: 0.02,
         pricedReplyCount: 2,
         costComplete: !costUnknown,
+      });
+    }
+  );
+
+  it.each([
+    {
+      name: 'nonbillable-only report',
+      usage: {
+        reasoning_tokens: 120,
+        total_tokens: 120,
+        audio_input_tokens: 4,
+        audio_output_tokens: 3,
+        audio_total_tokens: 7,
+        uncached_input_tokens: 0,
+      },
+      costComplete: true,
+    },
+    { name: 'cache-write report', usage: { cache_write_tokens: 3 }, costComplete: false },
+    {
+      name: 'legacy approval continuation',
+      usage: { input_tokens: 25, output_tokens: 3 },
+      costComplete: false,
+    },
+  ])(
+    'infers own pricing from a $name independently of a child receipt',
+    async ({ usage, costComplete }) => {
+      completeReferences();
+      const { room } = await createFixture([
+        makeEvent('$priced', AGENT, {
+          'io.mindroom.ai_run': { version: 1, cost: { usd: '0.25' } },
+        }),
+        makeEvent('$reply', AGENT, {
+          'io.mindroom.ai_run': {
+            version: 1,
+            status: 'completed',
+            model: { id: 'synthetic' },
+            cost: { subagents_usd: '1' },
+            usage,
+          },
+        }),
+      ]);
+      expect(summarizeThreadUsage(room, '$root')).toMatchObject({
+        totalCostUsd: 1.25,
+        subagentsCostUsd: 1,
+        costComplete,
+        tokensComplete: true,
+      });
+    }
+  );
+
+  it.each([
+    { flag: false, cost: { subagents_usd: '0.25' }, costComplete: true },
+    { flag: true, cost: { usd: '0', subagents_usd: '0.25' }, costComplete: false },
+  ])(
+    'gives explicit cost_unknown=$flag precedence over fallback and own price',
+    async ({ flag, cost, costComplete }) => {
+      completeReferences();
+      const { room } = await createFixture([
+        makeEvent('$reply', AGENT, {
+          'io.mindroom.ai_run': { version: 1, status: 'error', cost_unknown: flag, cost },
+          'io.mindroom.stream_status': 'interrupted',
+        }),
+      ]);
+      expect(summarizeThreadUsage(room, '$root')).toMatchObject({
+        totalCostUsd: 0.25,
+        costComplete,
+        tokensComplete: true,
       });
     }
   );
@@ -682,7 +750,7 @@ describe('summarizeThreadUsage', () => {
       percentage: 100,
       cacheReadTokens: 220_000,
     });
-    expect(summary?.costComplete).toBe(true);
+    expect(summary?.costComplete).toBe(false);
     expect(summary?.tokensComplete).toBe(true);
     expect(threadHasUsage(room, '$root')).toBe(true);
   });
