@@ -420,6 +420,7 @@ describe('summarizeThreadUsage', () => {
             version: 1,
             status: 'completed',
             cost: { workflows_usd: '0.10' },
+            usage: { input_tokens: 0, uncached_input_tokens: 0, duration: 7 },
             cost_unknown: costUnknown,
           },
         }),
@@ -438,6 +439,28 @@ describe('summarizeThreadUsage', () => {
       });
     }
   );
+
+  it('keeps descendant receipts but marks the cost incomplete for unpriced reasoning tokens', async () => {
+    completeReferences();
+    const { room } = await createFixture([
+      makeEvent('$reply', AGENT, {
+        'io.mindroom.ai_run': {
+          version: 1,
+          status: 'completed',
+          cost: { subagents_usd: '0.20', workflows_usd: '0.05' },
+          usage: { reasoning_tokens: 120 },
+        },
+      }),
+    ]);
+    const summary = summarizeThreadUsage(room, '$root');
+    expect(summary).toMatchObject({
+      totalCostUsd: 0.25,
+      subagentsCostUsd: 0.2,
+      costComplete: false,
+      tokensComplete: true,
+    });
+    expect(summary?.totalTokens).toBeUndefined();
+  });
 
   it('preserves native model and context order in the presence of an ignored silent run', async () => {
     const reply = (name: string, ts: number, input: number) =>
@@ -682,7 +705,7 @@ describe('summarizeThreadUsage', () => {
       percentage: 100,
       cacheReadTokens: 220_000,
     });
-    expect(summary?.costComplete).toBe(true);
+    expect(summary?.costComplete).toBe(false);
     expect(summary?.tokensComplete).toBe(true);
     expect(threadHasUsage(room, '$root')).toBe(true);
   });

@@ -31,6 +31,18 @@ const IGNORED_USERS_EVENT = 'm.ignored_user_list';
 const MICROS_PER_USD = 1_000_000;
 const DECIMAL_STRING = /^\d+(\.\d+)?(e[-+]?\d+)?$/i;
 const UNKNOWN_COST_ENDINGS = new Set(['cancelled', 'error', 'interrupted']);
+const REPORTED_TOKEN_COUNTERS = [
+  'input_tokens',
+  'output_tokens',
+  'total_tokens',
+  'audio_input_tokens',
+  'audio_output_tokens',
+  'audio_total_tokens',
+  'cache_read_tokens',
+  'cache_write_tokens',
+  'reasoning_tokens',
+  'uncached_input_tokens',
+] as const;
 const THREAD_EVENTS = [
   ThreadEvent.New,
   ThreadEvent.Update,
@@ -81,6 +93,12 @@ const asFinite = (v: unknown): number | undefined =>
   typeof v === 'number' && Number.isFinite(v) ? v : undefined;
 const isTokenCount = (v: unknown): v is number =>
   typeof v === 'number' && Number.isSafeInteger(v) && v >= 0;
+const hasReportedTokens = (usage: Record<string, unknown> | undefined): boolean =>
+  !!usage &&
+  REPORTED_TOKEN_COUNTERS.some((key) => {
+    const count = usage[key];
+    return isTokenCount(count) && count > 0;
+  });
 const asDecimal = (v: unknown): number | undefined => {
   const n = asFinite(typeof v === 'string' && DECIMAL_STRING.test(v) ? Number(v) : v);
   return n !== undefined && n >= 0 ? n : undefined;
@@ -381,13 +399,16 @@ export function summarizeThreadUsage(
     const costUsd = asDecimal(cost?.usd);
     const subUsd = asDecimal(cost?.subagents_usd);
     const workflowsUsd = asDecimal(cost?.workflows_usd);
+    const usage = isRecord(aiRun?.usage) ? aiRun.usage : undefined;
     const runStatus = typeof aiRun?.status === 'string' ? aiRun.status.toLowerCase() : undefined;
+    // Older replies can report usage without a price or cost_unknown. Descendant receipts do not price the reply itself.
     if (
       aiRun?.cost_unknown === true ||
       (costUsd === undefined &&
         (silent ||
           (runStatus && UNKNOWN_COST_ENDINGS.has(runStatus)) ||
-          (streamStatus && UNKNOWN_COST_ENDINGS.has(streamStatus))))
+          (streamStatus && UNKNOWN_COST_ENDINGS.has(streamStatus)) ||
+          hasReportedTokens(usage)))
     )
       unknownCost = true;
     if (costUsd !== undefined || subUsd !== undefined || workflowsUsd !== undefined) {
@@ -399,7 +420,6 @@ export function summarizeThreadUsage(
       subagentsMicros += sub;
       pricedReplyCount += 1;
     }
-    const usage = isRecord(aiRun?.usage) ? aiRun.usage : undefined;
     if (silent && !hasCompleteTokenUsage(usage)) unknownTokens = true;
     if (!aiRun) continue;
 

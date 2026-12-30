@@ -97,9 +97,18 @@ Toggling individual `show*` options hides them on the card while keeping the ful
 
 - **Data source:** Reads `io.mindroom.ai_run` (`version: 1`) metadata emitted by trusted MindRoom agents on the viewer's homeserver (skipping ignored users and redacted messages), including live streamed `m.replace` edits, server-bundled edits, encrypted-room decryptions, and bundled `thread.rootEvent` / `thread.replyToEvent` summaries on unopened threads.
 - **Silent runs:** Includes runs loaded in the live room timeline or by Chat while a thread is open, even if the thread has no AI replies. Runs loaded only by the open thread are released when it closes. The plugin never fetches additional history.
-- **Exact vs. lower-bound totals:** Exact figures require both full reply history back to the root and complete reference history for silent runs. A thread card can still show a lower bound after you close the thread. A silent run with missing cost or `cost_unknown: true` keeps the cost total a lower bound, but any known spend still counts. Missing or incomplete token reports on silent runs keep the token total a lower bound. A reply ending as `cancelled`, `error`, or `interrupted` without `cost.usd` also keeps the cost total a lower bound.
-  - Cards show lower bounds as `≥ $0.08` or `≥ 48k`; details say `At least $0.08` or `At least 48,000`. Lower bounds are floored at the displayed precision.
-- **Context &amp; latest model:** Reflect the most recent loaded reply or silent run that reported them.
+- **History coverage:** Exact totals require both full reply history back to the root and complete reference history for silent runs.
+  A thread card can return to showing a lower bound when you close the thread.
+  Cards show lower bounds as `≥ $0.08` or `≥ 48k`; details say `At least $0.08` or `At least 48,000`.
+  Lower bounds are rounded down at the displayed precision.
+- **Pricing:** Cost uses prices reported by the backend, including separate subagent and workflow receipts; the plugin does not estimate prices from usage or model names.
+  An explicit zero is a known price, but positive reported token usage without the run's own price makes cost incomplete, even if descendant receipts are priced.
+  `cost_unknown: true`, a silent run without its own price, or a reply ending as `cancelled`, `error`, or `interrupted` without its own price also keeps known spend a lower bound.
+  If no price was reported for any run or receipt, cost is omitted rather than shown as zero.
+- **Reported tokens:** Token totals reflect the reported input and output counts and their cache breakdown, not an estimate from the conversation text.
+  Missing or incomplete token reports on silent runs keep the token total a lower bound independently of pricing.
+- **Context &amp; latest model:** Context fill uses the most recent loaded reply or silent run that reports a valid context input count and a positive window size.
+  It is independent of thread token totals and pricing; model labels come from the loaded model reports.
 - **Low overhead:** All mounted cards in a room share a multiplexed Matrix room/client subscription. The badge and details share one subscription per thread to Chat’s loaded silent runs.
 
 </details>

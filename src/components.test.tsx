@@ -210,6 +210,75 @@ describe('ThreadCardUsage, ThreadUsageDetails, and room event multiplexer', () =
     expect(details.container.querySelector('[data-thread-usage-details]')).toBeNull();
   });
 
+  it('shows only known spend as a lower bound until the reply reports an explicit zero', async () => {
+    const { client, room } = createRoom();
+    const rootId = '$pricing';
+    const unpriced = {
+      version: 1,
+      status: 'completed',
+      usage: { input_tokens: 400, output_tokens: 100 },
+    };
+    const thread = await addThread(client, room, rootId, [
+      msg('$unpriced', AGENT, { 'io.mindroom.ai_run': unpriced }),
+    ]);
+    vi.spyOn(matrixSdk, 'getLoadedThreadSilentRuns').mockReturnValue({
+      events: [],
+      complete: true,
+    });
+    const { Component: Badge } = plugin.threadCardBadges![0]!;
+    const { Component: Details, shows } = plugin.threadDetails![0]!;
+    expect(shows?.(room, rootId)).toBe(true);
+    const { container } = await renderPluginComponent(
+      <>
+        <Badge room={room} threadId={rootId} />
+        <Details room={room} threadId={rootId} />
+      </>,
+      { id: PLUGIN_ID, plugin, client }
+    );
+    const cost = () => container.querySelector('[data-usage-cost]')?.textContent;
+    const detail = (kind: string) =>
+      container.querySelector(`[data-usage-detail="${kind}"] .mrtu-detail-value`)?.textContent;
+    expect(cost()).toBeUndefined();
+    expect(detail('cost')).toBeUndefined();
+    expect(detail('tokens')).toBe('500');
+
+    await act(async () => {
+      thread.addEvent(
+        replyIn(
+          rootId,
+          msg('$priced', AGENT, {
+            'io.mindroom.ai_run': {
+              version: 1,
+              cost: { usd: '0.25' },
+              usage: { input_tokens: 700 },
+            },
+          })
+        ),
+        false
+      );
+    });
+    expect(cost()).toBe('≥ $0.25');
+    expect(detail('cost')).toBe('At least $0.25');
+    expect(detail('tokens')).toBe('1,200');
+
+    const reply = thread.findEventById('$unpriced')!;
+    const edit = msg('$zero_price', AGENT, {
+      'm.new_content': {
+        msgtype: 'm.text',
+        body: 'Final reply',
+        'io.mindroom.ai_run': { ...unpriced, cost: { usd: '0' } },
+      },
+      'm.relates_to': { rel_type: RelationType.Replace, event_id: '$unpriced' },
+    });
+    await act(async () => {
+      reply.makeReplaced(edit);
+      client.emit(MatrixEventEvent.Replaced, reply);
+    });
+    expect(cost()).toBe('$0.25');
+    expect(detail('cost')).toBe('$0.25');
+    expect(detail('tokens')).toBe('1,200');
+  });
+
   it('updates a mounted badge and details from late detached runs and coverage-only publications', async () => {
     const { client, room } = createRoom();
     const aiRun = (usd: number, input: number) => ({
