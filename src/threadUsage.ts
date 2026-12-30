@@ -401,14 +401,16 @@ export function summarizeThreadUsage(
     const workflowsUsd = asDecimal(cost?.workflows_usd);
     const usage = isRecord(aiRun?.usage) ? aiRun.usage : undefined;
     const runStatus = typeof aiRun?.status === 'string' ? aiRun.status.toLowerCase() : undefined;
-    // Older replies can report usage without a price or cost_unknown. Descendant receipts do not price the reply itself.
+    // A direct workflow reports ledger tokens and their price together, with no lead-model charge.
+    const pricedDirectWorkflow =
+      typeof aiRun?.workflow_run_id === 'string' && workflowsUsd !== undefined;
     if (
       aiRun?.cost_unknown === true ||
       (costUsd === undefined &&
         (silent ||
           (runStatus && UNKNOWN_COST_ENDINGS.has(runStatus)) ||
           (streamStatus && UNKNOWN_COST_ENDINGS.has(streamStatus)) ||
-          hasReportedTokens(usage)))
+          (!pricedDirectWorkflow && hasReportedTokens(usage))))
     )
       unknownCost = true;
     if (costUsd !== undefined || subUsd !== undefined || workflowsUsd !== undefined) {

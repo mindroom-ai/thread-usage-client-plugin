@@ -279,6 +279,42 @@ describe('ThreadCardUsage, ThreadUsageDetails, and room event multiplexer', () =
     expect(detail('tokens')).toBe('1,200');
   });
 
+  it('shows a complete direct workflow’s price and reported tokens exactly', async () => {
+    const { client, room } = createRoom();
+    const rootId = '$workflow';
+    await addThread(client, room, rootId, [
+      msg('$report', AGENT, {
+        'io.mindroom.ai_run': {
+          version: 1,
+          status: 'completed',
+          workflow_run_id: 'sample-workflow',
+          cost: { workflows_usd: '0.25' },
+          usage: { input_tokens: 400, output_tokens: 100 },
+        },
+      }),
+    ]);
+    vi.spyOn(matrixSdk, 'getLoadedThreadSilentRuns').mockReturnValue({
+      events: [],
+      complete: true,
+    });
+    const { Component: Badge } = plugin.threadCardBadges![0]!;
+    const { Component: Details } = plugin.threadDetails![0]!;
+    const { container } = await renderPluginComponent(
+      <>
+        <Badge room={room} threadId={rootId} />
+        <Details room={room} threadId={rootId} />
+      </>,
+      { id: PLUGIN_ID, plugin, client }
+    );
+    expect(container.querySelector('[data-usage-cost]')?.textContent).toBe('$0.25');
+    expect(
+      container.querySelector('[data-usage-detail="cost"] .mrtu-detail-value')?.textContent
+    ).toBe('$0.25');
+    expect(
+      container.querySelector('[data-usage-detail="tokens"] .mrtu-detail-value')?.textContent
+    ).toBe('500');
+  });
+
   it('updates a mounted badge and details from late detached runs and coverage-only publications', async () => {
     const { client, room } = createRoom();
     const aiRun = (usd: number, input: number) => ({

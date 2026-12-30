@@ -103,6 +103,7 @@ Toggling individual `show*` options hides them on the card while keeping the ful
   Lower bounds are rounded down at the displayed precision.
 - **Pricing:** Cost uses prices reported by the backend, including separate subagent and workflow receipts; the plugin does not estimate prices from usage or model names.
   An explicit zero is a known price, but positive reported token usage without the run's own price makes cost incomplete, even if descendant receipts are priced.
+  For direct workflow replies, the workflow price covers the workflow's reported usage; there is no separate lead-model charge.
   `cost_unknown: true`, a silent run without its own price, or a reply ending as `cancelled`, `error`, or `interrupted` without its own price also keeps known spend a lower bound.
   If no price was reported for any run or receipt, cost is omitted rather than shown as zero.
 - **Reported tokens:** Token totals reflect the reported input and output counts and their cache breakdown, not an estimate from the conversation text.
