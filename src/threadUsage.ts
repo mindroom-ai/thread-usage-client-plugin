@@ -31,16 +31,12 @@ const IGNORED_USERS_EVENT = 'm.ignored_user_list';
 const MICROS_PER_USD = 1_000_000;
 const DECIMAL_STRING = /^\d+(\.\d+)?(e[-+]?\d+)?$/i;
 const UNKNOWN_COST_ENDINGS = new Set(['cancelled', 'error', 'interrupted']);
-const REPORTED_TOKEN_COUNTERS = [
+// Match the producer’s billable components, plus uncached input as derived evidence.
+const BILLABLE_USAGE_COUNTERS = [
   'input_tokens',
   'output_tokens',
-  'total_tokens',
-  'audio_input_tokens',
-  'audio_output_tokens',
-  'audio_total_tokens',
   'cache_read_tokens',
   'cache_write_tokens',
-  'reasoning_tokens',
   'uncached_input_tokens',
 ] as const;
 const THREAD_EVENTS = [
@@ -93,9 +89,9 @@ const asFinite = (v: unknown): number | undefined =>
   typeof v === 'number' && Number.isFinite(v) ? v : undefined;
 const isTokenCount = (v: unknown): v is number =>
   typeof v === 'number' && Number.isSafeInteger(v) && v >= 0;
-const hasReportedTokens = (usage: Record<string, unknown> | undefined): boolean =>
+const hasBillableUsage = (usage: Record<string, unknown> | undefined): boolean =>
   !!usage &&
-  REPORTED_TOKEN_COUNTERS.some((key) => {
+  BILLABLE_USAGE_COUNTERS.some((key) => {
     const count = usage[key];
     return isTokenCount(count) && count > 0;
   });
@@ -401,16 +397,23 @@ export function summarizeThreadUsage(
     const workflowsUsd = asDecimal(cost?.workflows_usd);
     const usage = isRecord(aiRun?.usage) ? aiRun.usage : undefined;
     const runStatus = typeof aiRun?.status === 'string' ? aiRun.status.toLowerCase() : undefined;
-    // A direct workflow has no lead-model charge; older replies reported its ledger in subagents_usd.
+    // A direct workflow has no lead-model charge, even when its priced ledger reaches a cost cap.
+    // Older workflow replies reported that ledger in subagents_usd.
+    const workflowId = aiRun?.workflow_run_id;
     const pricedDirectWorkflow =
-      typeof aiRun?.workflow_run_id === 'string' && (workflowsUsd ?? subUsd) !== undefined;
+      typeof workflowId === 'string' &&
+      workflowId.length > 0 &&
+      (workflowsUsd ?? subUsd) !== undefined;
+    const costUnknown = aiRun?.cost_unknown;
     if (
-      aiRun?.cost_unknown === true ||
-      (costUsd === undefined &&
-        (silent ||
-          (runStatus && UNKNOWN_COST_ENDINGS.has(runStatus)) ||
-          (streamStatus && UNKNOWN_COST_ENDINGS.has(streamStatus)) ||
-          (!pricedDirectWorkflow && hasReportedTokens(usage))))
+      (silent && costUsd === undefined) ||
+      (typeof costUnknown === 'boolean'
+        ? costUnknown
+        : costUsd === undefined &&
+          !pricedDirectWorkflow &&
+          ((runStatus && UNKNOWN_COST_ENDINGS.has(runStatus)) ||
+            (streamStatus && UNKNOWN_COST_ENDINGS.has(streamStatus)) ||
+            hasBillableUsage(usage)))
     )
       unknownCost = true;
     if (costUsd !== undefined || subUsd !== undefined || workflowsUsd !== undefined) {

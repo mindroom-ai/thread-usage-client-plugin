@@ -279,19 +279,24 @@ describe('ThreadCardUsage, ThreadUsageDetails, and room event multiplexer', () =
     expect(detail('tokens')).toBe('1,200');
   });
 
-  it.each(['workflows_usd', 'subagents_usd'])(
-    'shows exact direct workflow pricing from %s',
-    async (priceField) => {
+  it.each([
+    { priceField: 'workflows_usd', uncertainty: {}, label: '$0.000017' },
+    { priceField: 'subagents_usd', uncertainty: {}, label: '$0.000017' },
+    { priceField: 'workflows_usd', uncertainty: { cost_unknown: true }, label: '≥ $0.000017' },
+  ])(
+    'shows $label for a cost-capped direct workflow reporting $priceField',
+    async ({ priceField, uncertainty, label }) => {
       const { client, room } = createRoom();
       const rootId = '$workflow';
       await addThread(client, room, rootId, [
         msg('$report', AGENT, {
           'io.mindroom.ai_run': {
             version: 1,
-            status: 'completed',
+            status: 'error',
             workflow_run_id: 'sample-workflow',
-            cost: { [priceField]: '0.25' },
-            usage: { input_tokens: 400, output_tokens: 100 },
+            cost: { [priceField]: '0.000017' },
+            ...uncertainty,
+            usage: { input_tokens: 11, output_tokens: 3 },
           },
         }),
       ]);
@@ -308,13 +313,13 @@ describe('ThreadCardUsage, ThreadUsageDetails, and room event multiplexer', () =
         </>,
         { id: PLUGIN_ID, plugin, client }
       );
-      expect(container.querySelector('[data-usage-cost]')?.textContent).toBe('$0.25');
+      expect(container.querySelector('[data-usage-cost]')?.textContent).toBe(label);
       expect(
         container.querySelector('[data-usage-detail="cost"] .mrtu-detail-value')?.textContent
-      ).toBe('$0.25');
+      ).toBe(label.replace('≥ ', 'At least '));
       expect(
         container.querySelector('[data-usage-detail="tokens"] .mrtu-detail-value')?.textContent
-      ).toBe('500');
+      ).toBe('14');
     }
   );
 
